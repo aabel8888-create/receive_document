@@ -19,12 +19,12 @@ video{width:100%;height:100%;object-fit:cover}canvas{display:none}
 </head>
 <body>
 <h1>Air-Gap Optical Receiver</h1>
-<p class="sub">Point your phone at the moving QR code on the computer screen. Keep the camera view steady; missing frames are collected on the next loop.</p>
+<p class="sub">Point your phone at the centered 2×2 QR grid on the computer screen. The receiver scans all four screen quadrants; lost packets can be reconstructed from additional Fountain repair equations.</p>
 <button id="start">Enable camera & start scanning</button>
 <button id="stop" class="secondary" disabled>Stop camera</button>
 <div id="videoWrap"><video id="video" playsinline muted></video></div>
 <canvas id="canvas"></canvas>
-<div class="status"><div class="big" id="percent">0%</div><div id="status">Waiting for camera permission.</div><div class="hint" id="details"></div></div>
+<div class="status"><div class="big" id="percent">0%</div><div id="status">Waiting for camera permission.</div><div class="hint" id="details"></div><div class="hint" id="scanStats">Decoded: 0 · Valid equations: 0 · Bad packets: 0</div></div>
 <div id="grid"></div>
 <button id="download" disabled>Download reconstructed file</button>
 <button id="reset" class="secondary">Clear / start over</button>
@@ -39,48 +39,67 @@ video{width:100%;height:100%;object-fit:cover}canvas{display:none}
 const video=document.getElementById('video'), canvas=document.getElementById('canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
 const startBtn=document.getElementById('start'),stopBtn=document.getElementById('stop'),downloadBtn=document.getElementById('download');
 const statusEl=document.getElementById('status'),details=document.getElementById('details'),percent=document.getElementById('percent'),grid=document.getElementById('grid');
-let stream=null, raf=0, packets=new Map(), session=null, total=0, expectedCrc='', originalName='', busy=false, lastText='';
+let stream=null, raf=0, session=null, total=0, expectedCrc='', originalName='', busy=false, lastText='', lastScan=0, decodedCount=0, validCount=0, badCount=0;
+const rows=new Map(); let expectedSize=0, blockSize=0;
+const scanStats=document.getElementById('scanStats');
+function stats(){scanStats.textContent=`Decoded: ${decodedCount} · Valid equations: ${validCount} · Invalid: ${badCount}`}
 function say(s){statusEl.textContent=s}
 function crc32(bytes){let c=0xffffffff;for(const b of bytes){c^=b;for(let k=0;k<8;k++)c=(c&1)?(c>>>1)^0xedb88320:c>>>1}return ((c^0xffffffff)>>>0).toString(16).toUpperCase().padStart(8,'0')}
 function b64ToBytes(s){const bin=atob(s),out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out}
 function decodeUtf8B64(s){return new TextDecoder().decode(b64ToBytes(s))}
-function renderGrid(){grid.innerHTML='';for(let i=0;i<total;i++){const d=document.createElement('div');d.className='cell'+(packets.has(i)?' done':'');grid.appendChild(d)}
- const n=total?Math.floor(packets.size/total*100):0;percent.textContent=n+'%';details.textContent=total?`${packets.size} of ${total} packets · session ${session}`:''}
+function xorInto(a,b){for(let i=0;i<a.length;i++)a[i]^=b[i]}
+function renderGrid(){grid.innerHTML='';for(let i=0;i<total;i++){const d=document.createElement('div');d.className='cell'+(rows.has(i)?' done':'');grid.appendChild(d)}
+ const n=total?Math.floor(rows.size/total*100):0;percent.textContent=n+'%';details.textContent=total?`${rows.size} of ${total} independent equations · session ${session}`:''}
+function resetTransfer(){rows.clear();total=0;session=null;expectedCrc='';originalName='';expectedSize=0;blockSize=0;downloadBtn.disabled=true;renderGrid()}
 function accept(text){
- if(!text.startsWith('AOT2|')||text===lastText)return;lastText=text;
- const p=text.split('|');if(p.length!==9)return;
- const [,sid,seqS,totalS,crc,name64,sizeS,packetCrc,chunk]=p,seq=Number(seqS),count=Number(totalS),size=Number(sizeS);
- if(!Number.isInteger(seq)||!Number.isInteger(count)||count<1||count>200000||seq<0||seq>=count||!Number.isSafeInteger(size)||size<0)return;
- if(crc32(new TextEncoder().encode(chunk))!==packetCrc.toUpperCase())return;
- if(session!==null&&session!==sid){packets.clear();total=0;window.expectedSize=undefined;downloadBtn.disabled=true}
- session=sid;total=count;expectedCrc=crc.toUpperCase();originalName=decodeUtf8B64(name64);
- if(window.expectedSize!==undefined && window.expectedSize!==size){packets.clear();say('Packet metadata conflict; restart sender and scan again.');return}
- window.expectedSize=size;
- if(!packets.has(seq))packets.set(seq,chunk);
- renderGrid();say('Receiving packets…');
- if(packets.size===total)finish();
+ if(!text.startsWith('FNT1|'))return;decodedCount++;stats();if(text===lastText)return;lastText=text;
+ const p=text.split('|');if(p.length!==11){badCount++;stats();return;}
+ const [,sid,kS,seqS,degreeS,indexS,crc,name64,sizeS,packetCrc,payload64]=p;
+ const k=Number(kS),seq=Number(seqS),degree=Number(degreeS),size=Number(sizeS),indices=indexS?indexS.split(',').map(Number):[];
+ if(!Number.isInteger(k)||k<1||k>200000||!Number.isInteger(seq)||seq<0||!Number.isInteger(degree)||degree<1||degree>k||indices.length!==degree||!Number.isSafeInteger(size)||size<0){badCount++;stats();return;}
+ if(indices.some(x=>!Number.isInteger(x)||x<0||x>=k)||new Set(indices).size!==indices.length){badCount++;stats();return;}
+ const payload=b64ToBytes(payload64);if(!payload.length||crc32(new TextEncoder().encode(payload64))!==packetCrc.toUpperCase()){badCount++;stats();return;}
+ if(session!==null&&session!==sid)resetTransfer();
+ if(session===null){session=sid;total=k;expectedCrc=crc.toUpperCase();originalName=decodeUtf8B64(name64);expectedSize=size;blockSize=payload.length;}
+ if(session!==sid||total!==k||expectedCrc!==crc.toUpperCase()||expectedSize!==size||payload.length!==blockSize){badCount++;stats();return;}
+ let set=new Set(indices), data=payload.slice();
+ while(set.size){let pivot=Infinity;for(const v of set)if(v<pivot)pivot=v;const existing=rows.get(pivot);if(!existing){rows.set(pivot,{set,data});validCount++;stats();renderGrid();say('Receiving Fountain equations…');if(rows.size===total)finish();return;}for(const x of existing.set){if(set.has(x))set.delete(x);else set.add(x)}xorInto(data,existing.data);}
+ // A zero coefficient row is redundant; nonzero payload would indicate corruption.
+ if(data.some(x=>x!==0)){badCount++;stats();}
+ renderGrid();
 }
 function finish(){
  try{
-  let joined='';for(let i=0;i<total;i++){if(!packets.has(i))return;joined+=packets.get(i)}
-  const bytes=b64ToBytes(joined),actual=crc32(bytes);
-  if(bytes.length!==window.expectedSize){say('File size mismatch. Keep scanning or restart the transfer.');return}
-  if(actual!==expectedCrc){say(`All packets received, but checksum mismatch (${actual} ≠ ${expectedCrc}). Keep scanning and retry.`);return}
+  const solved=new Array(total);
+  for(let i=total-1;i>=0;i--){const row=rows.get(i);if(!row){say('More repair packets are needed. Keep scanning.');return;}const out=row.data.slice();for(const j of row.set){if(j!==i){if(!solved[j])throw new Error('Equation set is not solvable yet.');xorInto(out,solved[j]);}}solved[i]=out;}
+  const all=new Uint8Array(total*blockSize);for(let i=0;i<total;i++)all.set(solved[i],i*blockSize);
+  const bytes=all.slice(0,expectedSize),actual=crc32(bytes);
+  if(actual!==expectedCrc){say('Decoded equations but checksum mismatch. Keep scanning for more equations.');return;}
   const blob=new Blob([bytes],{type:'application/octet-stream'}),url=URL.createObjectURL(blob);
   downloadBtn.disabled=false;downloadBtn.onclick=()=>{const a=document.createElement('a');a.href=url;a.download=originalName||'received.bin';document.body.appendChild(a);a.click();a.remove()};
-  say('100% — file reconstructed and checksum verified. Tap Download.');
- }catch(e){say('Reconstruction error: '+e.message)}
+  percent.textContent='100%';say('100% — Fountain decode complete; checksum verified. Tap Download.');
+ }catch(e){say('Fountain decode: '+e.message)}
 }
 async function scan(){
  if(!stream||busy)return;busy=true;
  try{
-  if(video.readyState>=2){
-   canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0,canvas.width,canvas.height);
-   const img=ctx.getImageData(0,0,canvas.width,canvas.height);
-   if(typeof jsQR!=='undefined'){const code=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});if(code)accept(code.data)}
-   else say('QR decoder library did not load. Check internet connection or inline jsQR into this file.');
+  const now=performance.now();
+  if(video.readyState>=2 && now-lastScan>=100){
+   lastScan=now;
+   const w=video.videoWidth,h=video.videoHeight,side=Math.min(w,h),ox=Math.floor((w-side)/2),oy=Math.floor((h-side)/2),half=Math.floor(side/2);
+   // Sender V4 places four independent QR codes in a centered 2x2 square.
+   // Crop each quadrant separately so jsQR can decode each tile using the existing library.
+   const crops=[[ox,oy,side,side],[ox,oy,half,half],[ox+half,oy,half,half],[ox,oy+half,half,half],[ox+half,oy+half,half,half]];
+   for(const [x,y,cw,ch] of crops){
+    canvas.width=cw;canvas.height=ch;ctx.drawImage(video,x,y,cw,ch,0,0,cw,ch);
+    const img=ctx.getImageData(0,0,cw,ch);
+    if(typeof jsQR!=='undefined'){
+     const code=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});
+     if(code)accept(code.data);
+    }
+   }
   }
- }catch(e){/* transient camera frame errors are safe to ignore */}
+ }catch(e){say('Scan frame error: '+e.message)}
  busy=false;raf=requestAnimationFrame(scan);
 }
 startBtn.onclick=async()=>{
@@ -88,12 +107,12 @@ startBtn.onclick=async()=>{
   if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera API unavailable. Open this page in Safari/Chrome over HTTPS.');
   if(typeof jsQR==='undefined')throw new Error('QR decoder did not load. Check the network connection.');
   stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
-  video.srcObject=stream;await video.play();startBtn.disabled=true;stopBtn.disabled=false;say('Camera active. Aim at the computer QR code.');scan();
+  video.srcObject=stream;await video.play();startBtn.disabled=true;stopBtn.disabled=false;say('Camera active. Aim at the centered 2x2 Fountain QR grid on the computer screen.');scan();
  }catch(e){say('Camera could not start: '+e.message+' Check browser permission and use HTTPS.');}
 };
 function stop(){cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;startBtn.disabled=false;stopBtn.disabled=true;say('Camera stopped.')}
 stopBtn.onclick=stop;
-document.getElementById('reset').onclick=()=>{stop();packets.clear();session=null;total=0;expectedCrc='';originalName='';lastText='';window.expectedSize=undefined;downloadBtn.disabled=true;renderGrid();say('Cleared. Start the camera to scan a new transfer.')};
+document.getElementById('reset').onclick=()=>{stop();resetTransfer();lastText='';decodedCount=0;validCount=0;badCount=0;stats();say('Cleared. Start the camera to scan a new transfer.')};
 window.addEventListener('pagehide',stop);
 })();
 </script>
