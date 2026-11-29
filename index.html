@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang=”zh-TW”>
+<head>
+  <meta charset=”UTF-8”>
+  <meta name=”viewport” content=”width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no”>
+  <title>Air-Gap 手機光學接收器</title>
+  <script src=https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js></script>
+  <style>
+•	{ box-sizing: border-box; }
+    Body { margin: 0; background: #0f172a; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; min-height: 100vh; padding: 14px; }
+    H2 { margin: 0 0 10px; font-size: 18px; text-align: center; color: #38bdf8; }
+    .cam-wrap { position: relative; width: 100%; max-width: 460px; margin: 0 auto; border-radius: 14px; overflow: hidden; background: #000; aspect-ratio: 1/1; border: 2px solid #334155; }
+    Video { width: 100%; height: 100%; object-fit: cover; }
+    .guide { position: absolute; inset: 12%; border: 2px dashed rgba(56, 189, 248, 0.7); border-radius: 12px; pointer-events: none; }
+    .panel { max-width: 460px; width: 100%; margin: 14px auto 0; background: #1e293b; padding: 14px; border-radius: 12px; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 15px; gap: 8px; }
+    .fname { font-size: 13px; color: #cbd5e1; margin-bottom: 10px; word-break: break-all; background: #0f172a; padding: 6px 10px; border-radius: 6px; }
+    .badge { background: #0284c7; padding: 3px 10px; border-radius: 99px; font-weight: bold; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(14px, 1fr)); gap: 3px; max-height: 140px; overflow-y: auto; padding: 6px; background: #0f172a; border-radius: 8px; }
+    .cell { height: 14px; border-radius: 2px; background: #334155; transition: background 0.15s; }
+    .cell.ok { background: #22c55e; }
+    .actions { display: flex; gap: 10px; margin-top: 12px; }
+    Button { flex: 1; padding: 12px; border: none; border-radius: 10px; font-size: 15px; font-weight: bold; cursor: pointer; background: #38bdf8; color: #0f172a; }
+    Button.sec { background: #475569; color: #fff; }
+    Button:disabled { opacity: 0.4; cursor: not-allowed; }
+    #log { font-size: 12px; color: #94a3b8; margin-top: 8px; text-align: center; }
+  </style>
+</head>
+<body>
+  <h2>Air-Gap 視覺光學接收器</h2>
+  <div class=”cam-wrap”>
+    <video id=”video” playsinline muted></video>
+    <div class=”guide”></div>
+  </div>
+
+  <div class=”panel”>
+    <div class=”row”>
+      <span id=”statusText”>請點擊下方開啟相機對準螢幕</span>
+      <span class=”badge” id=”counter”>0 / ?</span>
+    </div>
+    <div class=”fname” id=”fileNameDisplay”>目標檔案：等待掃描第 1 個封包…</div>
+    <div class=”grid” id=”grid”></div>
+    <div class=”actions”>
+      <button id=”startBtn”>開啟相機掃描</button>
+      <button id=”resetBtn” class=”sec”>重置</button>
+      <button id=”dlBtn” disabled>下載檔案</button>
+    </div>
+    <div id=”log”>等待啟動…</div>
+  </div>
+
+  <canvas id=”scanCanvas” hidden></canvas>
+
+  <script>
+    Const video = document.getElementById(‘video’);
+    Const canvas = document.getElementById(‘scanCanvas’);
+    Const ctx = canvas.getContext(‘2d’, { willReadFrequently: true });
+    Const gridEl = document.getElementById(‘grid’);
+    Const counterEl = document.getElementById(‘counter’);
+    Const statusEl = document.getElementById(‘statusText’);
+    Const fileNameEl = document.getElementById(‘fileNameDisplay’);
+    Const logEl = document.getElementById(‘log’);
+    Const dlBtn = document.getElementById(‘dlBtn’);
+
+    Let chunks = [];
+    Let totalChunks = 0;
+    Let receivedCount = 0;
+    Let targetFileName = ‘’;
+    Let scanning = false;
+    Let detector = null;
+    Let finalBlobUrl = null;
+
+    If (‘BarcodeDetector’ in window) {
+      Detector = new BarcodeDetector({ formats: [‘qr_code’] });
+    }
+
+    Function crc16(str) {
+      Let c = 0xFFFF;
+      For (let I = 0; I < str.length; i++) {
+        C ^= str.charCodeAt(i);
+        For (let j = 0; j < 8; j++) c = (c & 1) ? (c >>> 1) ^ 0xA001 : c >>> 1;
+      }
+      Return c.toString(16).padStart(4, ‘0’);
+    }
+
+    Function decodeBase64UTF8(b64) {
+      Try {
+        Const binStr = atob(b64);
+        Const bytes = new Uint8Array(binStr.length);
+        For (let I = 0; I < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        Return new TextDecoder(‘utf-8’).decode(bytes);
+      } catch € {
+        Return ‘AirGap_Received_File.bin’;
+      }
+    }
+
+    Function initGrid(total) {
+      totalChunks = total;
+      chunks = new Array(total).fill(null);
+      receivedCount = 0;
+      targetFileName = ‘’;
+      fileNameEl.textContent = ‘目標檔案：等待掃描第 1 個封包…’;
+      gridEl.innerHTML = ‘’;
+      for (let I = 0; I < total; i++) {
+        const div = document.createElement(‘div’);
+        div.className = ‘cell’;
+        div.id = ‘c_’ + I;
+        gridEl.appendChild(div);
+      }
+      updateUI();
+    }
+
+    Function updateUI() {
+      counterEl.textContent = `${receivedCount} / ${totalChunks || ‘?’}`;
+      if (totalChunks > 0 && receivedCount === totalChunks) {
+        statusEl.textContent = ‘接收完成！正在還原檔案…’;
+        assembleAndDownload();
+      }
+    }
+
+    Function handlePayload(raw) {
+      If (!raw || !raw.startsWith(‘AG2|’)) return;
+      Const p1 = raw.indexOf(‘|’);
+      Const p2 = raw.indexOf(‘|’, p1 + 1);
+      Const p3 = raw.indexOf(‘|’, p2 + 1);
+      Const p4 = raw.indexOf(‘|’, p3 + 1);
+      If (p4 === -1) return;
+
+      Const expectedCrc = raw.slice(p1 + 1, p2);
+      Const body = raw.slice(p2 + 1);
+      If (crc16(body) !== expectedCrc) return;
+
+      Const idx = parseInt(raw.slice(p2 + 1, p3), 10);
+      Const total = parseInt(raw.slice(p3 + 1, p4), 10);
+
+      Let data = ‘’;
+      If (idx === 0) {
+        Const p5 = raw.indexOf(‘|’, p4 + 1);
+        If (p5 === -1) return;
+        Const b64Name = raw.slice(p4 + 1, p5);
+        Data = raw.slice(p5 + 1);
+        If (!targetFileName) {
+          targetFileName = decodeBase64UTF8(b64Name);
+          fileNameEl.textContent = ‘目標檔案：’ + targetFileName;
+        }
+      } else {
+        Data = raw.slice(p4 + 1);
+      }
+
+      If (totalChunks !== total) initGrid(total);
+      If (idx === 0 && !targetFileName) {
+        Const p5 = raw.indexOf(‘|’, p4 + 1);
+        targetFileName = decodeBase64UTF8(raw.slice(p4 + 1, p5));
+        fileNameEl.textContent = ‘目標檔案：’ + targetFileName;
+      }
+
+      If (chunks[idx] === null) {
+        Chunks[idx] = data;
+        receivedCount++;
+        const cell = document.getElementById(‘c_’ + idx);
+        if (cell) cell.classList.add(‘ok’);
+        if (navigator.vibrate) navigator.vibrate(15);
+        updateUI();
+      }
+    }
+
+    Function assembleAndDownload() {
+      Scanning = false;
+      Const fullB64 = chunks.join(‘’);
+      Const binStr = atob(fullB64);
+      Const bytes = new Uint8Array(binStr.length);
+      For (let I = 0; I < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+
+      Const blob = new Blob([bytes], { type: ‘application/octet-stream’ });
+      If (finalBlobUrl) URL.revokeObjectURL(finalBlobUrl);
+      finalBlobUrl = URL.createObjectURL(blob);
+
+      dlBtn.disabled = false;
+      statusEl.textContent = `已完成 (${(bytes.length / 1024).toFixed(1)} KB)`;
+      triggerDownload();
+    }
+
+    Function triggerDownload() {
+      If (!finalBlobUrl) return;
+      Const a = document.createElement(‘a’);
+      a.href = finalBlobUrl;
+      a.download = targetFileName || `AirGap_${Date.now()}.bin`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    Async function scanLoop() {
+      If (!scanning) return;
+      If (video.readyState === video.HAVE_ENOUGH_DATA) {
+        Const size = Math.min(video.videoWidth, video.videoHeight);
+        Const sx = (video.videoWidth – size) / 2;
+        Const sy = (video.videoHeight – size) / 2;
+        Canvas.width = canvas.height = Math.min(size, 720);
+        Ctx.drawImage(video, sx, sy, size, size, 0, 0, canvas.width, canvas.height);
+
+        Try {
+          If (detector) {
+            Const codes = await detector.detect(canvas);
+            For (const code of codes) handlePayload(code.rawValue);
+          } else if (window.jsQR) {
+            Const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            Const code = jsQR(imgData.data, canvas.width, canvas.height, { inversionAttempts: ‘dontInvert’ });
+            If (code) handlePayload(code.data);
+          }
+        } catch € {}
+      }
+      requestAnimationFrame(scanLoop);
+    }
+
+    Document.getElementById(‘startBtn’).onclick = async () => {
+      Try {
+        Const stream = await navigator.mediaDevices.getUserMedia({
+          Video: { facingMode: ‘environment’, width: { ideal: 1280 }, height: { ideal: 720 } },
+          Audio: false
+        });
+        Video.srcObject = stream;
+        Await video.play();
+        Scanning = true;
+        statusEl.textContent = ‘掃描中，請對準螢幕 QR Code…’;
+        logEl.textContent = detector ? ‘解碼引擎：硬體原生 BarcodeDetector’ : ‘解碼引擎：jsQR 軟體解碼’;
+        scanLoop();
+      } catch (err) {
+        Alert(‘無法開啟相機，請確認網址為 HTTPS 並允許相機權限。\n錯誤：’ + err.message);
+      }
+    };
+
+    Document.getElementById(‘resetBtn’).onclick = () => {
+      Chunks = []; totalChunks = 0; receivedCount = 0; targetFileName = ‘’;
+      gridEl.innerHTML = ‘’;
+      fileNameEl.textContent = ‘目標檔案：等待掃描第 1 個封包…’;
+      dlBtn.disabled = true; counterEl.textContent = ‘0 / ?’;
+      statusEl.textContent = ‘已重置，請重新掃描’;
+      if (!scanning && video.srcObject) { scanning = true; scanLoop(); }
+    };
+
+    dlBtn.onclick = triggerDownload;
+  </script>
+</body>
+</html>
+
+
