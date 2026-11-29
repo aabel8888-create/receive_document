@@ -1,314 +1,96 @@
-<!DOCTYPE html>
-<html lang=”zh-TW”>
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset=”UTF-8”>
-  <meta name=”viewport” content=”width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no”>
-  <title>Air-Gap 手機光學接收器 v2.1</title>
-  <style>
-•	{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    Body {
-      Margin: 0; background: #0f172a; color: #f8fafc;
-      Font-family: system-ui, -apple-system, sans-serif;
-      Display: flex; flex-direction: column; min-height: 100vh;
-      Padding: 16px; font-size: 18px;
-    }
-    H2 { margin: 0 0 12px; font-size: 21px; text-align: center; color: #38bdf8; }
-    .cam-wrap {
-      Position: relative; width: 100%; max-width: 500px; margin: 0 auto;
-      Border-radius: 16px; overflow: hidden; background: #000;
-      Aspect-ratio: 1 / 1; border: 3px solid #334155;
-    }
-    Video { width: 100%; height: 100%; object-fit: cover; display: block; }
-    .guide {
-      Position: absolute; inset: 10%;
-      Border: 3px dashed rgba(56, 189, 248, 0.85);
-      Border-radius: 14px; pointer-events: none;
-    }
-    .panel {
-      Max-width: 500px; width: 100%; margin: 16px auto 0;
-      Background: #1e293b; padding: 18px; border-radius: 16px;
-    }
-    .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 10px; }
-    #statusText { font-size: 18px; font-weight: 600; line-height: 1.3; }
-    .badge {
-      Background: #0284c7; padding: 6px 14px; border-radius: 99px;
-      Font-size: 18px; font-weight: bold; font-variant-numeric: tabular-nums; white-space: nowrap;
-    }
-    .fname {
-      Font-size: 16px; color: #e2e8f0; margin-bottom: 14px; word-break: break-all;
-      Background: #0f172a; padding: 10px 12px; border-radius: 10px; border: 1px solid #334155;
-    }
-    .grid {
-      Display: grid; grid-template-columns: repeat(auto-fill, minmax(20px, 1fr));
-      Gap: 5px; max-height: 160px; overflow-y: auto; padding: 8px;
-      Background: #0f172a; border-radius: 10px;
-    }
-    .cell { height: 20px; border-radius: 4px; background: #334155; transition: background 0.15s; }
-    .cell.ok { background: #22c55e; }
-    .actions { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
-    .sub-actions { display: flex; gap: 12px; }
-    Button {
-      Width: 100%; min-height: 58px; padding: 14px 16px; border: none; border-radius: 12px;
-      Font-size: 20px; font-weight: bold; cursor: pointer; background: #38bdf8; color: #0f172a;
-    }
-    Button:active { transform: scale(0.98); }
-    Button.sec { background: #475569; color: #fff; font-size: 18px; }
-    Button.dl { background: #22c55e; color: #052e16; font-size: 18px; }
-    Button:disabled { opacity: 0.35; cursor: not-allowed; transform: none; }
-    #errBox {
-      Display: none; margin-top: 12px; padding: 12px; background: #7f1d1d;
-      Border: 1px solid #ef4444; color: #fecaca; border-radius: 10px;
-      Font-size: 15px; line-height: 1.4; word-break: break-word;
-    }
-    #log { font-size: 14px; color: #94a3b8; margin-top: 12px; text-align: center; }
-  </style>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10243a"><title>Air-Gap Optical Receiver</title>
+<style>
+:root{font-family:system-ui,-apple-system,sans-serif;color:#172b4d;background:#f2f6fa}
+*{box-sizing:border-box}body{margin:0;padding:16px 14px 32px;max-width:760px;margin-inline:auto}
+h1{font-size:25px;margin:8px 0}.sub{color:#53677e;line-height:1.45}
+button{border:0;border-radius:14px;background:#1769aa;color:white;font-size:19px;font-weight:700;padding:16px 18px;min-height:58px;width:100%;margin:8px 0}
+button.secondary{background:#dce8f2;color:#17324e}button:disabled{opacity:.45}
+#videoWrap{position:relative;background:#101820;border-radius:16px;overflow:hidden;aspect-ratio:4/3;margin:12px 0}
+video{width:100%;height:100%;object-fit:cover}canvas{display:none}
+.status{padding:12px;border-radius:12px;background:white;margin:10px 0;line-height:1.4}
+#grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;margin:12px 0}
+.cell{aspect-ratio:1;border-radius:4px;background:#d7e0e8}.cell.done{background:#16875d}
+.big{font-size:25px;font-weight:800}.hint{font-size:14px;color:#586d82}
+</style>
 </head>
 <body>
-  <h2>Air-Gap 視覺光學接收器 (v2.1)</h2>
+<h1>Air-Gap Optical Receiver</h1>
+<p class="sub">Point your phone at the moving QR code on the computer screen. Keep the camera view steady; missing frames are collected on the next loop.</p>
+<button id="start">Enable camera & start scanning</button>
+<button id="stop" class="secondary" disabled>Stop camera</button>
+<div id="videoWrap"><video id="video" playsinline muted></video></div>
+<canvas id="canvas"></canvas>
+<div class="status"><div class="big" id="percent">0%</div><div id="status">Waiting for camera permission.</div><div class="hint" id="details"></div></div>
+<div id="grid"></div>
+<button id="download" disabled>Download reconstructed file</button>
+<button id="reset" class="secondary">Clear / start over</button>
+<p class="hint">Privacy: decoding and reconstruction happen in this browser tab. The page does not upload captured data. Camera access requires HTTPS (GitHub Pages is HTTPS).</p>
 
-  <div class=”cam-wrap”>
-    <video id=”video” autoplay playsinline muted></video>
-    <div class=”guide”></div>
-  </div>
-
-  <div class=”panel”>
-    <div class=”row”>
-      <span id=”statusText”>請點擊下方按鈕開啟相機</span>
-      <span class=”badge” id=”counter”>0 / ?</span>
-    </div>
-    <div class=”fname” id=”fileNameDisplay”>目標檔案：等待掃描第 1 個封包…</div>
-    <div class=”grid” id=”grid”></div>
-
-    <div class=”actions”>
-      <button id=”startBtn” type=”button”>📷 開啟相機掃描</button>
-      <div class=”sub-actions”>
-        <button id=”resetBtn” type=”button” class=”sec”>重新掃描</button>
-        <button id=”dlBtn” type=”button” class=”dl” disabled>下載檔案</button>
-      </div>
-    </div>
-
-    <div id=”errBox”></div>
-    <div id=”log”>狀態：程式已載入就緒</div>
-  </div>
-
-  <canvas id=”scanCanvas” hidden></canvas>
-
-  <script>
-    Const video = document.getElementById(‘video’);
-    Const canvas = document.getElementById(‘scanCanvas’);
-    Const ctx = canvas.getContext(‘2d’, { willReadFrequently: true });
-    Const gridEl = document.getElementById(‘grid’);
-    Const counterEl = document.getElementById(‘counter’);
-    Const statusEl = document.getElementById(‘statusText’);
-    Const fileNameEl = document.getElementById(‘fileNameDisplay’);
-    Const logEl = document.getElementById(‘log’);
-    Const errBox = document.getElementById(‘errBox’);
-    Const dlBtn = document.getElementById(‘dlBtn’);
-    Const startBtn = document.getElementById(‘startBtn’);
-
-    Let chunks = [];
-    Let totalChunks = 0;
-    Let receivedCount = 0;
-    Let targetFileName = ‘’;
-    Let scanning = false;
-    Let detector = null;
-    Let finalBlobUrl = null;
-
-    Function showError(msg) {
-      errBox.style.display = ‘block’;
-      errBox.textContent = msg;
-    }
-
-    Try {
-      If (‘BarcodeDetector’ in window) {
-        Detector = new BarcodeDetector({ formats: [‘qr_code’] });
-      }
-    } catch € {
-      Detector = null;
-    }
-
-    Function crc16(str) {
-      Let c = 0xFFFF;
-      For (let I = 0; I < str.length; i++) {
-        C ^= str.charCodeAt(i);
-        For (let j = 0; j < 8; j++) c = (c & 1) ? (c >>> 1) ^ 0xA001 : c >>> 1;
-      }
-      Return c.toString(16).padStart(4, ‘0’);
-    }
-
-    Function decodeBase64UTF8(b64) {
-      Try {
-        Const binStr = atob(b64);
-        Const bytes = new Uint8Array(binStr.length);
-        For (let I = 0; I < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-        Return new TextDecoder(‘utf-8’).decode(bytes);
-      } catch € {
-        Return ‘AirGap_Received_File.bin’;
-      }
-    }
-
-    Function initGrid(total) {
-      totalChunks = total;
-      chunks = new Array(total).fill(null);
-      receivedCount = 0;
-      targetFileName = ‘’;
-      fileNameEl.textContent = ‘目標檔案：等待掃描第 1 個封包…’;
-      gridEl.innerHTML = ‘’;
-      for (let I = 0; I < total; i++) {
-        const div = document.createElement(‘div’);
-        div.className = ‘cell’;
-        div.id = ‘c_’ + I;
-        gridEl.appendChild(div);
-      }
-      updateUI();
-    }
-
-    Function updateUI() {
-      counterEl.textContent = `${receivedCount} / ${totalChunks || ‘?’}`;
-      if (totalChunks > 0 && receivedCount === totalChunks) {
-        statusEl.textContent = ‘接收完成！正在還原檔案…’;
-        assembleAndDownload();
-      }
-    }
-
-    Function handlePayload(raw) {
-      If (!raw || !raw.startsWith(‘AG2|’)) return;
-      Const p1 = raw.indexOf(‘|’);
-      Const p2 = raw.indexOf(‘|’, p1 + 1);
-      Const p3 = raw.indexOf(‘|’, p2 + 1);
-      Const p4 = raw.indexOf(‘|’, p3 + 1);
-      If (p4 === -1) return;
-
-      Const expectedCrc = raw.slice(p1 + 1, p2);
-      Const body = raw.slice(p2 + 1);
-      If (crc16(body) !== expectedCrc) return;
-
-      Const idx = parseInt(raw.slice(p2 + 1, p3), 10);
-      Const total = parseInt(raw.slice(p3 + 1, p4), 10);
-
-      Let data = ‘’;
-      If (idx === 0) {
-        Const p5 = raw.indexOf(‘|’, p4 + 1);
-        If (p5 === -1) return;
-        Const b64Name = raw.slice(p4 + 1, p5);
-        Data = raw.slice(p5 + 1);
-        If (totalChunks !== total) initGrid(total);
-        If (!targetFileName) {
-          targetFileName = decodeBase64UTF8(b64Name);
-          fileNameEl.textContent = ‘目標檔案：’ + targetFileName;
-        }
-      } else {
-        Data = raw.slice(p4 + 1);
-        If (totalChunks !== total) initGrid(total);
-      }
-
-      If (chunks[idx] === null) {
-        Chunks[idx] = data;
-        receivedCount++;
-        const cell = document.getElementById(‘c_’ + idx);
-        if (cell) cell.classList.add(‘ok’);
-        if (navigator.vibrate) navigator.vibrate(20);
-        updateUI();
-      }
-    }
-
-    Function assembleAndDownload() {
-      Scanning = false;
-      Const fullB64 = chunks.join(‘’);
-      Const binStr = atob(fullB64);
-      Const bytes = new Uint8Array(binStr.length);
-      For (let I = 0; I < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-
-      Const blob = new Blob([bytes], { type: ‘application/octet-stream’ });
-      If (finalBlobUrl) URL.revokeObjectURL(finalBlobUrl);
-      finalBlobUrl = URL.createObjectURL(blob);
-
-      dlBtn.disabled = false;
-      statusEl.textContent = `已完成 (${(bytes.length / 1024).toFixed(1)} KB)`;
-      triggerDownload();
-    }
-
-    Function triggerDownload() {
-      If (!finalBlobUrl) return;
-      Const a = document.createElement(‘a’);
-      a.href = finalBlobUrl;
-      a.download = targetFileName || `AirGap_${Date.now()}.bin`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }
-
-    Async function scanLoop() {
-      If (!scanning) return;
-      If (video.readyState === video.HAVE_ENOUGH_DATA) {
-        Const size = Math.min(video.videoWidth, video.videoHeight);
-        Const sx = (video.videoWidth – size) / 2;
-        Const sy = (video.videoHeight – size) / 2;
-        Canvas.width = canvas.height = Math.min(size, 720);
-        Ctx.drawImage(video, sx, sy, size, size, 0, 0, canvas.width, canvas.height);
-
-        Try {
-          If (detector) {
-            Const codes = await detector.detect(canvas);
-            For (const code of codes) handlePayload(code.rawValue);
-          } else if (window.jsQR) {
-            Const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            Const code = jsQR(imgData.data, canvas.width, canvas.height, { inversionAttempts: ‘dontInvert’ });
-            If (code) handlePayload(code.data);
-          }
-        } catch € {}
-      }
-      requestAnimationFrame(scanLoop);
-    }
-
-    startBtn.addEventListener(‘click’, async () => {
-      errBox.style.display = ‘none’;
-      statusEl.textContent = ‘正在啟動相機…’;
-
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        statusEl.textContent = ‘瀏覽器不支援相機介面’;
-        showError(‘無法取得相機介面。目前協定為：’ + location.protocol + ‘（必須為 https: 才能開啟相機）。’);
-        return;
-      }
-
-      Try {
-        Let stream;
-        Try {
-          Stream = await navigator.mediaDevices.getUserMedia({
-            Video: { facingMode: { ideal: ‘environment’ } },
-            Audio: false
-          });
-        } catch (e1) {
-          Stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-        }
-
-        Video.srcObject = stream;
-        Await video.play();
-        Scanning = true;
-        startBtn.textContent = ‘相機運作中’;
-        statusEl.textContent = ‘掃描中，請對準螢幕 QR Code…’;
-        logEl.textContent = detector ? ‘引擎：Chrome 原生硬體解碼’ : (window.jsQR ? ‘引擎：jsQR 備援解碼’ : ‘警告：jsQR 尚未載入完成’);
-        scanLoop();
-      } catch (err) {
-        statusEl.textContent = ‘相機啟動被拒絕’;
-        showError(‘錯誤代碼：’ + err.name + ‘（’ + err.message + ‘）。請點擊網址列左側設定圖示，將「相機」設為允許。’);
-      }
-    });
-
-    Document.getElementById(‘resetBtn’).addEventListener(‘click’, () => {
-      Chunks = []; totalChunks = 0; receivedCount = 0; targetFileName = ‘’;
-      gridEl.innerHTML = ‘’;
-      fileNameEl.textContent = ‘目標檔案：等待掃描第 1 個封包…’;
-      dlBtn.disabled = true; counterEl.textContent = ‘0 / ?’;
-      statusEl.textContent = ‘已重置，請重新對準螢幕’;
-      if (!scanning && video.srcObject) { scanning = true; scanLoop(); }
-    });
-
-    dlBtn.addEventListener(‘click’, triggerDownload);
-  </script>
-  <!—放在底部並設為 async，完全不阻塞按鈕事件綁定 
-  <script async src=https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js></script>
-</body>
-</html>
-
-
+<!-- jsQR is used for iOS Safari compatibility. For a fully self-contained page,
+     download jsQR and inline its minified source here before publishing. -->
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script>
+(() => {
+'use strict';
+const video=document.getElementById('video'), canvas=document.getElementById('canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
+const startBtn=document.getElementById('start'),stopBtn=document.getElementById('stop'),downloadBtn=document.getElementById('download');
+const statusEl=document.getElementById('status'),details=document.getElementById('details'),percent=document.getElementById('percent'),grid=document.getElementById('grid');
+let stream=null, raf=0, packets=new Map(), session=null, total=0, expectedCrc='', originalName='', busy=false, lastText='';
+function say(s){statusEl.textContent=s}
+function crc32(bytes){let c=0xffffffff;for(const b of bytes){c^=b;for(let k=0;k<8;k++)c=(c&1)?(c>>>1)^0xedb88320:c>>>1}return ((c^0xffffffff)>>>0).toString(16).toUpperCase().padStart(8,'0')}
+function b64ToBytes(s){const bin=atob(s),out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out}
+function decodeUtf8B64(s){return new TextDecoder().decode(b64ToBytes(s))}
+function renderGrid(){grid.innerHTML='';for(let i=0;i<total;i++){const d=document.createElement('div');d.className='cell'+(packets.has(i)?' done':'');grid.appendChild(d)}
+ const n=total?Math.floor(packets.size/total*100):0;percent.textContent=n+'%';details.textContent=total?`${packets.size} of ${total} packets · session ${session}`:''}
+function accept(text){
+ if(!text.startsWith('AOT1|')||text===lastText)return;lastText=text;
+ const p=text.split('|');if(p.length!==7)return;
+ const [,sid,seqS,totalS,crc,name64,chunk]=p,seq=Number(seqS),count=Number(totalS);
+ if(!Number.isInteger(seq)||!Number.isInteger(count)||count<1||count>200000||seq<0||seq>=count)return;
+ if(session!==null&&session!==sid){packets.clear();total=0;downloadBtn.disabled=true}
+ session=sid;total=count;expectedCrc=crc.toUpperCase();originalName=decodeUtf8B64(name64);
+ if(!packets.has(seq))packets.set(seq,chunk);
+ renderGrid();say('Receiving packets…');
+ if(packets.size===total)finish();
+}
+function finish(){
+ try{
+  let joined='';for(let i=0;i<total;i++){if(!packets.has(i))return;joined+=packets.get(i)}
+  const bytes=b64ToBytes(joined),actual=crc32(bytes);
+  if(actual!==expectedCrc){say(`All packets received, but checksum mismatch (${actual} ≠ ${expectedCrc}). Keep scanning and retry.`);return}
+  const blob=new Blob([bytes],{type:'application/octet-stream'}),url=URL.createObjectURL(blob);
+  downloadBtn.disabled=false;downloadBtn.onclick=()=>{const a=document.createElement('a');a.href=url;a.download=originalName||'received.bin';document.body.appendChild(a);a.click();a.remove()};
+  say('100% — file reconstructed and checksum verified. Tap Download.');
+ }catch(e){say('Reconstruction error: '+e.message)}
+}
+async function scan(){
+ if(!stream||busy)return;busy=true;
+ try{
+  if(video.readyState>=2){
+   canvas.width=video.videoWidth;canvas.height=video.videoHeight;ctx.drawImage(video,0,0,canvas.width,canvas.height);
+   const img=ctx.getImageData(0,0,canvas.width,canvas.height);
+   if(typeof jsQR!=='undefined'){const code=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});if(code)accept(code.data)}
+   else say('QR decoder library did not load. Check internet connection or inline jsQR into this file.');
+  }
+ }catch(e){/* transient camera frame errors are safe to ignore */}
+ busy=false;raf=requestAnimationFrame(scan);
+}
+startBtn.onclick=async()=>{
+ try{
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera API unavailable. Open this page in Safari/Chrome over HTTPS.');
+  if(typeof jsQR==='undefined')throw new Error('QR decoder did not load. Check the network connection.');
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+  video.srcObject=stream;await video.play();startBtn.disabled=true;stopBtn.disabled=false;say('Camera active. Aim at the computer QR code.');scan();
+ }catch(e){say('Camera could not start: '+e.message+' Check browser permission and use HTTPS.');}
+};
+function stop(){cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;startBtn.disabled=false;stopBtn.disabled=true;say('Camera stopped.')}
+stopBtn.onclick=stop;
+document.getElementById('reset').onclick=()=>{stop();packets.clear();session=null;total=0;expectedCrc='';originalName='';lastText='';downloadBtn.disabled=true;renderGrid();say('Cleared. Start the camera to scan a new transfer.')};
+window.addEventListener('pagehide',stop);
+})();
+</script>
+</body></html>
