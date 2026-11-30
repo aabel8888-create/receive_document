@@ -157,10 +157,12 @@ function rsDecode(msg, nsym) {
 }
 
 /* ------------------------------------------------------------------ layout */
-const ALLOWED_N = [40, 56, 72];
+// Frame sizes in cells (nx, ny). Wide 16:9 grids use a landscape monitor much better than a square.
+const SIZES = [[72, 40], [96, 54], [128, 72], [40, 40], [56, 56], [72, 72]];
+const ECC = 0.16;                      // Reed-Solomon parity fraction (corrects ~8% byte errors per codeword)
 const PALETTE = [[255, 40, 40], [40, 255, 40], [50, 90, 255], [255, 255, 255]];   // R G B W
 const HEADER_BYTES = 13, CRC_BYTES = 4, PACKET_OVERHEAD = HEADER_BYTES + CRC_BYTES;
-const MAGIC = 0xC1;
+const MAGIC = 0xC2;
 
 // 16 symbols = Walsh rows 1..8 and their complements (all weight 8, mutual Hamming distance >= 8)
 function parity(x) { x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return x & 1; }
@@ -176,37 +178,37 @@ const WALSH = [];             // WALSH[r-1][j] = +1/-1
 })();
 
 const layoutCache = {};
-function layout(N) {
-  if (layoutCache[N]) return layoutCache[N];
-  const kind = new Uint8Array(N * N);           // 0 data, 1 anchor zone, 2 calibration
-  for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-    if ((r < 8 || r >= N - 8) && (c < 8 || c >= N - 8)) kind[r * N + c] = 1;
+function layout(nx, ny) {
+  if (ny === undefined) ny = nx;
+  const key = nx + 'x' + ny;
+  if (layoutCache[key]) return layoutCache[key];
+  const kind = new Uint8Array(nx * ny);           // 0 data, 1 anchor zone, 2 calibration
+  for (let r = 0; r < ny; r++) for (let c = 0; c < nx; c++) {
+    if ((r < 8 || r >= ny - 8) && (c < 8 || c >= nx - 8)) kind[r * nx + c] = 1;
   }
-  for (let k = 0; k < 8; k++) kind[8 + k] = 2;   // row 0, columns 8..15
+  for (let k = 0; k < 8; k++) kind[8 + k] = 2;     // row 0, columns 8..15
   const list = [];
-  for (let i = 0; i < N * N; i++) if (kind[i] === 0) list.push(i);
+  for (let i = 0; i < nx * ny; i++) if (kind[i] === 0) list.push(i);
   const cells = Int32Array.from(list);
   const bits = cells.length * 6, B = Math.floor(bits / 8);
   const m = Math.ceil(B / 255), base = Math.floor(B / m), extra = B % m;
   const lens = [], nsyms = [], dlens = [];
   let DB = 0;
   for (let i = 0; i < m; i++) {
-    const len = base + (i < extra ? 1 : 0), ns = Math.max(2, 2 * Math.round(len * 0.1));
+    const len = base + (i < extra ? 1 : 0), ns = Math.max(2, 2 * Math.round(len * ECC / 2));
     lens.push(len); nsyms.push(ns); dlens.push(len - ns); DB += len - ns;
   }
   const oc = new Int32Array(B), op = new Int32Array(B);
   let t = 0;
   for (let pos = 0; pos <= base; pos++) for (let cw = 0; cw < m; cw++) if (pos < lens[cw]) { oc[t] = cw; op[t] = pos; t++; }
-  const S = bits / 8 | 0;
   const mask = new Uint8Array(Math.ceil(bits / 8) + 1);
   let x = 0x9E3779B9 | 0;
   for (let i = 0; i < mask.length; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; mask[i] = (x >>> 8) & 255; }
-  return (layoutCache[N] = { N, kind, cells, bits, B, m, lens, nsyms, dlens, DB, oc, op, mask, L: DB - PACKET_OVERHEAD, S });
+  return (layoutCache[key] = { nx, ny, key, kind, cells, bits, B, m, lens, nsyms, dlens, DB, oc, op, mask, L: DB - PACKET_OVERHEAD });
 }
 
 /* ----------------------------------------------- packet <-> cells (sender) */
-function packetToCells(packet, N) {
-  const lay = layout(N);
+function packetToCells(packet, lay) {
   if (packet.length !== lay.DB) throw new Error('packet size ' + packet.length + ' != frame capacity ' + lay.DB);
   const cws = []; let off = 0;
   for (let i = 0; i < lay.m; i++) { cws.push(rsEncode(packet.subarray(off, off + lay.dlens[i]), lay.nsyms[i])); off += lay.dlens[i]; }
@@ -222,13 +224,12 @@ function packetToCells(packet, N) {
 }
 
 /** Draws a full frame through fill(x,y,w,h,colourIdx 0..3). Canvas must be cleared to black by the caller.
- *  Frame area = (N + 2*margin) * cellPx square; returns that size in px. */
-function drawFrame(fill, N, vals, cellPx, margin) {
-  const lay = layout(N), mg = margin * cellPx;
+ *  Frame area = (nx + 2*margin) x (ny + 2*margin) cells; returns [widthPx, heightPx]. */
+function drawFrame(fill, lay, vals, cellPx, margin) {
+  const nx = lay.nx, ny = lay.ny, mg = margin * cellPx;
   const ed = []; for (let j = 0; j <= 4; j++) ed.push(Math.round(cellPx * j / 4));
   const cell = (r, c) => [mg + c * cellPx, mg + r * cellPx];
-  // anchors
-  const corners = [[0, 0], [0, N - 7], [N - 7, 0], [N - 7, N - 7]];
+  const corners = [[0, 0], [0, nx - 7], [ny - 7, 0], [ny - 7, nx - 7]];
   for (const [r0, c0] of corners) for (let dr = 0; dr < 7; dr++) for (let dc = 0; dc < 7; dc++) {
     const d = Math.max(Math.abs(dr - 3), Math.abs(dc - 3));
     if (d === 2) continue;
@@ -249,22 +250,22 @@ function drawFrame(fill, N, vals, cellPx, margin) {
   };
   for (let k = 0; k < 8; k++) { const [x, y] = cell(0, 8 + k); fill(x, y, cellPx, cellPx, k & 3); }   // solid colour patches
   for (let i = 0; i < lay.cells.length; i++) {
-    const idx = lay.cells[i], r = (idx / N) | 0, c = idx - r * N, v = vals[i];
+    const idx = lay.cells[i], r = (idx / nx) | 0, c = idx - r * nx, v = vals[i];
     const [x, y] = cell(r, c);
     sub(x, y, v >> 2, v & 3);
   }
-  return (N + 2 * margin) * cellPx;
+  return [(nx + 2 * margin) * cellPx, (ny + 2 * margin) * cellPx];
 }
 
 /** Convenience: render to an RGBA buffer (tests / non-canvas use). */
-function renderRGBA(N, vals, cellPx, margin) {
-  const size = (N + 2 * margin) * cellPx, data = new Uint8ClampedArray(size * size * 4);
+function renderRGBA(lay, vals, cellPx, margin) {
+  const width = (lay.nx + 2 * margin) * cellPx, height = (lay.ny + 2 * margin) * cellPx, data = new Uint8ClampedArray(width * height * 4);
   for (let i = 3; i < data.length; i += 4) data[i] = 255;
   drawFrame((x, y, w, h, ci) => {
     const p = PALETTE[ci];
-    for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) { const o = (yy * size + xx) * 4; data[o] = p[0]; data[o + 1] = p[1]; data[o + 2] = p[2]; }
-  }, N, vals, cellPx, margin);
-  return { width: size, height: size, data };
+    for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) { const o = (yy * width + xx) * 4; data[o] = p[0]; data[o + 1] = p[1]; data[o + 2] = p[2]; }
+  }, lay, vals, cellPx, margin);
+  return { width, height, data };
 }
 
 /* ------------------------------------------------------------- packet format */
@@ -289,23 +290,70 @@ function parsePacket(p) {
 }
 
 /* --------------------------------------------------------------- container */
-/** [u16 nameLen][utf8 name][file bytes][crc32 LE of everything before] */
-function buildContainer(name, data) {
+/** [u8 flags][u16 nameLen][utf8 name][body][crc32 LE of everything before]; flags bit0 = body is deflate-raw */
+function buildContainerRaw(name, body, flags) {
   const nb = new TextEncoder().encode(name).subarray(0, 1000);
-  const out = new Uint8Array(2 + nb.length + data.length + 4);
-  out[0] = nb.length & 255; out[1] = nb.length >> 8;
-  out.set(nb, 2); out.set(data, 2 + nb.length);
+  const out = new Uint8Array(3 + nb.length + body.length + 4);
+  out[0] = flags; out[1] = nb.length & 255; out[2] = nb.length >> 8;
+  out.set(nb, 3); out.set(body, 3 + nb.length);
   const c = crc32(out, 0, out.length - 4), o = out.length - 4;
   out[o] = c; out[o + 1] = c >>> 8; out[o + 2] = c >>> 16; out[o + 3] = c >>> 24;
   return out;
 }
+function buildContainer(name, data) { return buildContainerRaw(name, data, 0); }
+async function streamThrough(ts, u8) {
+  const w = ts.writable.getWriter(); w.write(u8); w.close();
+  return new Uint8Array(await new Response(ts.readable).arrayBuffer());
+}
+/** Compresses when it helps (CompressionStream 'deflate-raw'); returns {bytes, compressed, rawLen, bodyLen}. */
+async function makeContainer(name, data) {
+  let body = data, flags = 0;
+  if (typeof CompressionStream !== 'undefined' && data.length > 64) {
+    try { const z = await streamThrough(new CompressionStream('deflate-raw'), data); if (z.length < data.length * 0.95) { body = z; flags = 1; } } catch (e) {}
+  }
+  return { bytes: buildContainerRaw(name, body, flags), compressed: !!flags, rawLen: data.length, bodyLen: body.length };
+}
 function parseContainer(b) {
-  if (b.length < 6) return null;
+  if (b.length < 8) return null;
   const o = b.length - 4, c = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
   if (crc32(b, 0, o) !== c) return null;
-  const nl = b[0] | (b[1] << 8);
-  if (2 + nl > o) return null;
-  return { name: new TextDecoder().decode(b.subarray(2, 2 + nl)), data: b.subarray(2 + nl, o) };
+  const nl = b[1] | (b[2] << 8);
+  if (3 + nl > o) return null;
+  return { flags: b[0], name: new TextDecoder().decode(b.subarray(3, 3 + nl)), data: b.subarray(3 + nl, o) };
+}
+/** Verifies CRC, decompresses if needed. Throws Error('nodecomp') if the browser cannot inflate. */
+async function openContainer(b) {
+  const pc = parseContainer(b);
+  if (!pc) return null;
+  if (pc.flags & 1) {
+    if (typeof DecompressionStream === 'undefined') throw new Error('nodecomp');
+    return { name: pc.name, data: await streamThrough(new DecompressionStream('deflate-raw'), pc.data) };
+  }
+  return { name: pc.name, data: pc.data };
+}
+/** Minimal store-only ZIP writer (UTF-8 names) for multi-file transfers. files = [{name, data:Uint8Array}] */
+function makeZip(files) {
+  const enc = new TextEncoder(), parts = [], central = []; let off = 0;
+  const d = new Date(), dt = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
+    dd = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+  for (const f of files) {
+    const nb = enc.encode(f.name), crc = crc32(f.data), sz = f.data.length;
+    const lh = new Uint8Array(30 + nb.length), v = new DataView(lh.buffer);
+    v.setUint32(0, 0x04034b50, true); v.setUint16(4, 20, true); v.setUint16(6, 0x0800, true); v.setUint16(8, 0, true);
+    v.setUint16(10, dt, true); v.setUint16(12, dd, true); v.setUint32(14, crc, true); v.setUint32(18, sz, true); v.setUint32(22, sz, true);
+    v.setUint16(26, nb.length, true); v.setUint16(28, 0, true); lh.set(nb, 30);
+    parts.push(lh, f.data);
+    const ch = new Uint8Array(46 + nb.length), c = new DataView(ch.buffer);
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true);
+    c.setUint16(12, dt, true); c.setUint16(14, dd, true); c.setUint32(16, crc, true); c.setUint32(20, sz, true); c.setUint32(24, sz, true);
+    c.setUint16(28, nb.length, true); c.setUint32(42, off, true); ch.set(nb, 46);
+    central.push(ch); off += lh.length + sz;
+  }
+  const cdSize = central.reduce((a, b) => a + b.length, 0), end = new Uint8Array(22), e = new DataView(end.buffer);
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, cdSize, true); e.setUint32(16, off, true);
+  const all = parts.concat(central, [end]), out = new Uint8Array(all.reduce((a, b) => a + b.length, 0)); let p = 0;
+  for (const a of all) { out.set(a, p); p += a.length; }
+  return out;
 }
 
 /* ---------------------------------------------------------------- fountain */
@@ -388,6 +436,7 @@ class FountainDecoder {
   /** Back-substitution; returns container bytes (length totalLen) */
   solve() {
     if (!this.complete) return null;
+    if (this._out) return this._out;                  // solving mutates rows in place: must run exactly once
     const { K, Lw, W } = this;
     for (let p = K - 1; p >= 0; p--) {
       const row = this.rows[p], coef = row.coef;
@@ -403,7 +452,7 @@ class FountainDecoder {
     }
     const out = new Uint8Array(K * this.L);
     for (let i = 0; i < K; i++) out.set(new Uint8Array(this.rows[i].data.buffer, 0, this.L), i * this.L);
-    return out.subarray(0, this.totalLen);
+    return (this._out = out.subarray(0, this.totalLen));
   }
 }
 
@@ -509,24 +558,19 @@ function pickQuads(cands) {
     const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4, cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
     q.sort((p1, p2) => Math.atan2(p1.y - cy, p1.x - cx) - Math.atan2(p2.y - cy, p2.x - cx));
     const mavg = (q[0].m + q[1].m + q[2].m + q[3].m) / 4;
-    let mn = 1e9, mx = 0; const sides = [];
-    for (let i = 0; i < 4; i++) {
-      const p = q[i], s = q[(i + 1) % 4], len = Math.hypot(p.x - s.x, p.y - s.y);
-      sides.push(len); mn = Math.min(mn, len); mx = Math.max(mx, len);
-      if (Math.abs(p.m - mavg) > mavg * 0.45) { mn = 0; }
-    }
-    if (mn <= 0 || mx / mn > 1.7) continue;
+    if (q.some(p => Math.abs(p.m - mavg) > mavg * 0.45)) continue;
     const dg = Math.hypot(q[0].x - q[2].x, q[0].y - q[2].y) / Math.hypot(q[1].x - q[3].x, q[1].y - q[3].y);
     if (dg < 0.6 || dg > 1.67) continue;
-    let bestN = 0, bestErr = 1e9;
-    for (const N of ALLOWED_N) {
-      let e = 0; for (const s of sides) e += Math.abs(s / mavg / (N - 7) - 1);
-      e /= 4; if (e < bestErr) { bestErr = e; bestN = N; }
+    const sides = [];
+    for (let i = 0; i < 4; i++) { const p = q[i], s = q[(i + 1) % 4]; sides.push(Math.hypot(p.x - s.x, p.y - s.y)); }
+    for (const [nx, ny] of SIZES) for (let rot = 0; rot < 4; rot++) {
+      const ex = [nx - 7, ny - 7, nx - 7, ny - 7]; let e = 0;
+      for (let i = 0; i < 4; i++) e += Math.abs(sides[(i + rot) % 4] / mavg / ex[i] - 1);
+      e /= 4;
+      if (e < 0.2) out.push({ q, nx, ny, rot, err: e });
     }
-    if (bestErr > 0.2) continue;
-    out.push({ q, N: bestN, err: bestErr });
   }
-  return out.sort((a, b) => a.err - b.err).slice(0, 3);
+  return out.sort((a, b) => a.err - b.err).slice(0, 4);
 }
 
 const WSGN = WALSH;
@@ -582,11 +626,12 @@ function samplePoint(H, u, v, rgba, w, h, out) {
   for (let c = 0; c < 3; c++) out[c] = rgba[o + c] * (1 - fx) * (1 - fy) + rgba[o + 4 + c] * fx * (1 - fy) + rgba[o2 + c] * (1 - fx) * fy + rgba[o2 + 4 + c] * fx * fy;
 }
 
-function tryDecode(rgba, w, h, f, quad, N, rot, Hover) {
+function tryDecode(rgba, w, h, f, quad, lay, rot, Hover) {
+  const nx = lay.nx, ny = lay.ny;
   let Hh = Hover;
   if (!Hh) {
     const pts = []; for (let i = 0; i < 4; i++) { const p = quad[(i + rot) % 4]; pts.push([p.x * f, p.y * f]); }
-    const src = [[3.5, 3.5], [N - 3.5, 3.5], [N - 3.5, N - 3.5], [3.5, N - 3.5]];
+    const src = [[3.5, 3.5], [nx - 3.5, 3.5], [nx - 3.5, ny - 3.5], [3.5, ny - 3.5]];
     Hh = solveHomography(src, pts);
   }
   if (!Hh) return { fail: 'homography' };
@@ -594,7 +639,7 @@ function tryDecode(rgba, w, h, f, quad, N, rot, Hover) {
   // black level: sample the black margin one and a half cells above the frame
   const black = [0, 0, 0], pt = new Float32Array(3);
   for (let i = 0; i < 12; i++) {
-    samplePoint(Hh, 8 + i * (N - 16) / 11, -1.5, rgba, w, h, pt);
+    samplePoint(Hh, 8 + i * (nx - 16) / 11, -1.5, rgba, w, h, pt);
     black[0] += pt[0] / 12; black[1] += pt[1] / 12; black[2] += pt[2] / 12;
   }
   // calibration patches (row 0, cols 8..15): solid colours R,G,B,W,R,G,B,W. Use the 4 central sub-blocks.
@@ -616,10 +661,10 @@ function tryDecode(rgba, w, h, f, quad, N, rot, Hover) {
     const d = Math.hypot(ref[a][0] - ref[b][0], ref[a][1] - ref[b][1], ref[a][2] - ref[b][2]);
     if (d < 0.12) return { fail: 'calib-colour' };
   }
-  const lay = layout(N), n = lay.cells.length;
+  const n = lay.cells.length;
   const S = new Uint8Array(lay.mask.length), vals = new Uint8Array(n), chr = new Float32Array(n * 4);
   for (let i = 0; i < n; i++) {
-    const idx = lay.cells[i], r = (idx / N) | 0, c = idx - r * N;
+    const idx = lay.cells[i], r = (idx / nx) | 0, c = idx - r * nx;
     decodeCell(0, 0, Hh, f, rgba, w, h, r, c, sb);
     const s = symbolOf(sb); chroma(sb, s.id, black, ch); chr.set(ch, i * 4);
     let bq = 0, bd = 1e9;
@@ -642,12 +687,12 @@ function tryDecode(rgba, w, h, f, quad, N, rot, Hover) {
   }
   const parsed = parsePacket(packet);
   if (!parsed) return { fail: 'crc', vals };
-  return { ok: true, packet: parsed, N, corrected, totalBytes: lay.B };
+  return { ok: true, packet: parsed, lay, corrected, totalBytes: lay.B };
 }
 
 /** Full camera pipeline. rgba = Uint8ClampedArray of an RGBA frame (w x h). */
 function decodeCamera(rgba, w, h, opts) {
-  if (opts && opts.H) return tryDecode(rgba, w, h, 1, null, opts.N, 0, opts.H);
+  if (opts && opts.H) return tryDecode(rgba, w, h, 1, null, opts.lay, 0, opts.H);
   const f = w > 2600 ? 3 : (w > 1100 ? 2 : 1), dw = Math.floor(w / f), dh = Math.floor(h / f);
   if (!_gray || _gray.length < dw * dh) _gray = new Uint8Array(dw * dh);
   const g = _gray;
@@ -662,19 +707,18 @@ function decodeCamera(rgba, w, h, opts) {
   if (!quads.length) return { ok: false, fail: 'geometry', found: cands.length };
   let last = null;
   for (const qd of quads) {
-    for (let rot = 0; rot < 4; rot++) {
-      const r = tryDecode(rgba, w, h, f, qd.q, qd.N, rot);
-      if (r.ok) { r.quad = qd.q.map(p => [p.x * f, p.y * f]); return r; }
-      if (!last || (r.fail === 'rs' || r.fail === 'crc')) { last = r; last.quad = qd.q.map(p => [p.x * f, p.y * f]); last.N = qd.N; }
-    }
+    const lay = layout(qd.nx, qd.ny), r = tryDecode(rgba, w, h, f, qd.q, lay, qd.rot);
+    r.quad = qd.q.map(p => [p.x * f, p.y * f]);
+    if (r.ok) return r;
+    if (!last || r.fail === 'rs' || r.fail === 'crc') { last = r; last.lay = lay; }
   }
   last.ok = false;
   return last;
 }
 
 const api = {
-  ALLOWED_N, PALETTE, PACKET_OVERHEAD, crc32, rsEncode, rsDecode, layout, packetToCells, drawFrame, renderRGBA,
-  makePacket, parsePacket, buildContainer, parseContainer, rowBits, FountainEncoder, FountainDecoder,
+  SIZES, PALETTE, PACKET_OVERHEAD, crc32, rsEncode, rsDecode, layout, packetToCells, drawFrame, renderRGBA,
+  makePacket, parsePacket, buildContainer, parseContainer, makeContainer, openContainer, makeZip, rowBits, FountainEncoder, FountainDecoder,
   decodeCamera, solveHomography, _tryDecode: tryDecode
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AG = api;
@@ -702,7 +746,7 @@ function ui() {
     (secs > 1 && dec ? ' · 有效速率 ' + (dec.received * dec.L / secs / 1024).toFixed(1) + ' KB/s' : '');
 }
 function resetAll() {
-  dec = null; key = ''; fileInfo = null; done = null; t0 = 0; dlBtn.disabled = true;
+  dec = null; key = ''; fileInfo = null; done = null; finishing = false; t0 = 0; dlBtn.disabled = true;
   Object.assign(S, { frames: 0, ok: 0, fail: {}, uniq: 0 }); ui();
 }
 function drawQuad(quad, good) {
@@ -713,24 +757,28 @@ function drawQuad(quad, good) {
   octx.lineWidth = Math.max(3, vw / 200); octx.strokeStyle = good ? '#27d17f' : '#ffb020';
   octx.beginPath(); quad.forEach((p, i) => i ? octx.lineTo(p[0], p[1]) : octx.moveTo(p[0], p[1])); octx.closePath(); octx.stroke();
 }
+let finishing = false;
 function onPacket(res) {
-  const p = res.packet, lay = AG.layout(res.N);
-  if (p.payload.length !== lay.L || p.totalLen < 6 || p.totalLen > 400 * 1024 * 1024) { S.fail.bad = (S.fail.bad || 0) + 1; return; }
-  const k = p.sid + ':' + res.N + ':' + p.totalLen;
-  if (k !== key) {
-    if (done) return;                                   // finished; ignore until reset
-    key = k; dec = new AG.FountainDecoder(p.sid, p.totalLen, lay.L); t0 = performance.now();
-  }
-  if (done) return;
+  if (done || finishing) return;
+  const p = res.packet, lay = res.lay;
+  if (p.payload.length !== lay.L || p.totalLen < 8 || p.totalLen > 400 * 1024 * 1024) { S.fail.bad = (S.fail.bad || 0) + 1; return; }
+  const k = p.sid + ':' + lay.key + ':' + p.totalLen;
+  if (k !== key) { key = k; dec = new AG.FountainDecoder(p.sid, p.totalLen, lay.L); t0 = performance.now(); }
   dec.add(p.seq, p.payload);
-  if (dec.complete) finish();
-  say(dec.complete ? '還原中…' : '接收中… 持續對準畫面');
+  if (dec.complete) finish(); else say('接收中… 持續對準畫面');
 }
-function finish() {
+async function finish() {
+  if (finishing || done) return;                    // finish() must run exactly once per decoder
+  finishing = true;
   say('正在還原檔案…');
-  setTimeout(() => {
-    const bytes = dec.solve(), pc = bytes && AG.parseContainer(bytes);
-    if (!pc) { say('還原完成但整檔 CRC32 不符（可能是不同傳輸的封包混入）。已自動重新開始，請再掃一次。'); const k = key; resetAll(); return; }
+  try {
+    await new Promise(r => setTimeout(r, 20));
+    const bytes = dec.solve(), pc = bytes && await AG.openContainer(bytes);
+    if (!pc) {
+      // Should not happen (every packet is CRC-checked). Start over automatically and keep the camera running.
+      say('整檔驗證失敗，已自動重新接收（相機持續掃描中）。'); S.fail.fileCrc = (S.fail.fileCrc || 0) + 1;
+      dec = null; key = ''; finishing = false; ui(); return;
+    }
     const blob = new Blob([pc.data], { type: 'application/octet-stream' }), url = URL.createObjectURL(blob);
     done = { name: pc.name || 'received.bin', size: pc.data.length };
     dlBtn.disabled = false; dlBtn.textContent = '下載 ' + done.name + '（' + done.size + ' B）';
@@ -738,7 +786,10 @@ function finish() {
     say('100% — 已完成並通過 CRC32 驗證。請按下方按鈕下載。');
     stop(true); ui();
     try { navigator.vibrate && navigator.vibrate(200); } catch (e) {}
-  }, 30);
+  } catch (e) {
+    say(e.message === 'nodecomp' ? '此瀏覽器不支援解壓縮（DecompressionStream），請更新 Chrome / Safari 16.4+ 後重試。' : '還原失敗：' + e.message);
+  }
+  finishing = false;
 }
 function processFrame() {
   const vw = video.videoWidth, vh = video.videoHeight;
