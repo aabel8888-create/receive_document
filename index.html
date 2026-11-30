@@ -1,119 +1,804 @@
 <!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#10243a"><title>Air-Gap Optical Receiver</title>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10243a"><title>AirGap Cimbar Receiver V5</title>
 <style>
-:root{font-family:system-ui,-apple-system,sans-serif;color:#172b4d;background:#f2f6fa}
-*{box-sizing:border-box}body{margin:0;padding:16px 14px 32px;max-width:760px;margin-inline:auto}
-h1{font-size:25px;margin:8px 0}.sub{color:#53677e;line-height:1.45}
-button{border:0;border-radius:14px;background:#1769aa;color:white;font-size:19px;font-weight:700;padding:16px 18px;min-height:58px;width:100%;margin:8px 0}
+:root{font-family:system-ui,-apple-system,"Microsoft JhengHei",sans-serif;color:#172b4d;background:#f2f6fa}
+*{box-sizing:border-box}body{margin:0;padding:14px 14px 32px;max-width:760px;margin-inline:auto}
+h1{font-size:23px;margin:6px 0}.sub{color:#53677e;line-height:1.45;font-size:14px}
+button{border:0;border-radius:14px;background:#1769aa;color:#fff;font-size:18px;font-weight:700;padding:14px 16px;min-height:54px;width:100%;margin:6px 0}
 button.secondary{background:#dce8f2;color:#17324e}button:disabled{opacity:.45}
-#videoWrap{position:relative;background:#101820;border-radius:16px;overflow:hidden;aspect-ratio:4/3;margin:12px 0}
-video{width:100%;height:100%;object-fit:cover}canvas{display:none}
-.status{padding:12px;border-radius:12px;background:white;margin:10px 0;line-height:1.4}
-#grid{display:grid;grid-template-columns:repeat(10,1fr);gap:4px;margin:12px 0}
-.cell{aspect-ratio:1;border-radius:4px;background:#d7e0e8}.cell.done{background:#16875d}
-.big{font-size:25px;font-weight:800}.hint{font-size:14px;color:#586d82}
-</style>
-</head>
+#videoWrap{position:relative;background:#101820;border-radius:16px;overflow:hidden;aspect-ratio:4/3;margin:10px 0}
+#video,#overlay{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#work{display:none}
+.status{padding:12px;border-radius:12px;background:#fff;margin:10px 0;line-height:1.45}
+.big{font-size:28px;font-weight:800}.hint{font-size:13px;color:#586d82}
+#bar{height:14px;border-radius:7px;background:#d7e0e8;overflow:hidden;margin:8px 0}
+#fill{height:100%;width:0;background:#16875d;transition:width .15s}
+#stats{font-variant-numeric:tabular-nums}
+</style></head>
 <body>
-<h1>Air-Gap Optical Receiver</h1>
-<p class="sub">Point your phone at the centered 2×2 QR grid on the computer screen. The receiver scans all four screen quadrants; lost packets can be reconstructed from additional Fountain repair equations.</p>
-<button id="start">Enable camera & start scanning</button>
-<button id="stop" class="secondary" disabled>Stop camera</button>
-<div id="videoWrap"><video id="video" playsinline muted></video></div>
-<canvas id="canvas"></canvas>
-<div class="status"><div class="big" id="percent">0%</div><div id="status">Waiting for camera permission.</div><div class="hint" id="details"></div><div class="hint" id="scanStats">Decoded: 0 · Valid equations: 0 · Bad packets: 0</div></div>
-<div id="grid"></div>
-<button id="download" disabled>Download reconstructed file</button>
-<button id="reset" class="secondary">Clear / start over</button>
-<p class="hint">Privacy: decoding and reconstruction happen in this browser tab. The page does not upload captured data. Camera access requires HTTPS (GitHub Pages is HTTPS).</p>
+<h1>Air-Gap 光學接收端 V5 (Cimbar 色彩矩陣)</h1>
+<p class="sub">把手機對準電腦螢幕上的彩色方塊矩陣，<b>四個角落的白色方框都要進入畫面</b>。收到足夠的封包（約檔案區塊數 + 2 個，不論順序、不論漏掃哪些）就會自動還原檔案，不需要收完全部。</p>
+<button id="start">開啟相機並開始掃描</button>
+<button id="stop" class="secondary" disabled>停止相機</button>
+<div id="videoWrap"><video id="video" playsinline muted></video><canvas id="overlay"></canvas></div>
+<canvas id="work"></canvas>
+<div class="status">
+  <div class="big" id="percent">0%</div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="status">等待開啟相機。</div>
+  <div class="hint" id="details"></div>
+  <div class="hint" id="stats"></div>
+</div>
+<button id="download" disabled>下載還原後的檔案</button>
+<button id="reset" class="secondary">清除 / 重新開始</button>
+<p class="hint">隱私：解碼與還原都在此瀏覽器分頁內完成，不會上傳任何資料；本頁不需網路即可運作。相機功能需要 HTTPS（GitHub Pages 即是）或 localhost。</p>
+<script>/* AirGap Optical Transfer V5 - "CMB1" colour-tile matrix codec + rateless fountain.
+ *
+ * Shared by the sender page (encode / draw) and the receiver page (camera decode).
+ * No dependencies. Works in browsers and in plain JS test harnesses.
+ *
+ * Cimbar-style design (own implementation, NOT bit-compatible with libcimbar):
+ *   - square grid of N x N cells on a black background
+ *   - every cell = 16-way "shape" (4x4 sub-block Walsh pattern, 4 bits) x 4 colours (2 bits) = 6 bits
+ *   - four QR-like finder anchors at the corners (1:1:3:1:1, inverted), perspective-corrected by homography
+ *   - 8 colour-calibration cells next to the top-left anchor
+ *   - payload whitened, split into interleaved Reed-Solomon (GF(256)) codewords
+ *   - packet = header + fountain payload + CRC32
+ * Fountain (GF(2) rateless): first K packets systematic, afterwards unlimited random dense XOR
+ * equations. Receiver needs only about K + 2 independent packets, in ANY order, from ANY rounds.
+ */
+(function (root) {
+'use strict';
 
-<!-- jsQR is used for iOS Safari compatibility. For a fully self-contained page,
-     download jsQR and inline its minified source here before publishing. -->
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+/* ------------------------------------------------------------------ CRC32 */
+const CRC_T = (function () {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(b, start, end) {
+  start = start || 0; if (end === undefined) end = b.length;
+  let c = 0xFFFFFFFF;
+  for (let i = start; i < end; i++) c = CRC_T[(c ^ b[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+/* ----------------------------------------------------- Reed-Solomon GF(256) */
+const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+(function () {
+  let x = 1;
+  for (let i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; }
+  for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+})();
+function gmul(a, b) { return (a && b) ? EXP[LOG[a] + LOG[b]] : 0; }
+function gdiv(a, b) { return a ? EXP[LOG[a] + 255 - LOG[b]] : 0; }
+
+const genCache = {};
+function rsGen(nsym) {
+  if (genCache[nsym]) return genCache[nsym];
+  let g = [1];
+  for (let i = 0; i < nsym; i++) {
+    const ng = new Array(g.length + 1).fill(0);
+    for (let j = 0; j < g.length; j++) { ng[j] ^= g[j]; ng[j + 1] ^= gmul(g[j], EXP[i]); }
+    g = ng;
+  }
+  return (genCache[nsym] = Uint8Array.from(g));
+}
+/** data (Uint8Array k) -> codeword (k + nsym), systematic: data first, parity last. */
+function rsEncode(data, nsym) {
+  const g = rsGen(nsym), k = data.length, out = new Uint8Array(k + nsym);
+  out.set(data);
+  for (let i = 0; i < k; i++) {
+    const c = out[i];
+    if (c) for (let j = 1; j < g.length; j++) out[i + j] ^= gmul(g[j], c);
+  }
+  out.set(data);
+  return out;
+}
+function rsSyndromes(msg, nsym) {
+  const n = msg.length, s = new Uint8Array(nsym); let any = 0;
+  for (let i = 0; i < nsym; i++) {
+    let v = 0;
+    for (let j = 0; j < n; j++) v = (v ? EXP[LOG[v] + i] : 0) ^ msg[j];
+    s[i] = v; any |= v;
+  }
+  return { s, any };
+}
+/** Corrects msg in place (codeword incl. parity). Returns true if valid / corrected. */
+function rsDecode(msg, nsym) {
+  const n = msg.length;
+  const sy = rsSyndromes(msg, nsym);
+  if (!sy.any) return true;
+  const S = sy.s;
+  // Berlekamp-Massey (ascending coefficients)
+  let C = [1], B = [1], L = 0, m = 1, b = 1;
+  for (let nn = 0; nn < nsym; nn++) {
+    let d = S[nn];
+    for (let i = 1; i <= L; i++) d ^= gmul(C[i] || 0, S[nn - i]);
+    if (d === 0) { m++; continue; }
+    const coef = gdiv(d, b);
+    if (2 * L <= nn) {
+      const T = C.slice();
+      while (C.length < B.length + m) C.push(0);
+      for (let i = 0; i < B.length; i++) C[i + m] ^= gmul(coef, B[i]);
+      L = nn + 1 - L; B = T; b = d; m = 1;
+    } else {
+      while (C.length < B.length + m) C.push(0);
+      for (let i = 0; i < B.length; i++) C[i + m] ^= gmul(coef, B[i]);
+      m++;
+    }
+  }
+  if (L * 2 > nsym || L === 0) return false;
+  C.length = L + 1;
+  // Chien search
+  const pos = [];
+  for (let j = 0; j < n; j++) {
+    const xinv = EXP[(255 - ((n - 1 - j) % 255)) % 255];
+    let v = 0, p = 1;
+    for (let i = 0; i <= L; i++) { v ^= gmul(C[i], p); p = gmul(p, xinv); }
+    if (v === 0) pos.push(j);
+  }
+  if (pos.length !== L) return false;
+  // Omega = S(x) * Lambda(x) mod x^nsym
+  const omega = new Uint8Array(nsym);
+  for (let i = 0; i < nsym; i++) for (let j = 0; j <= L && j <= i; j++) omega[i] ^= gmul(C[j], S[i - j]);
+  for (const j of pos) {
+    const xl = (n - 1 - j) % 255, X = EXP[xl], xinv = EXP[(255 - xl) % 255];
+    let om = 0, p = 1;
+    for (let i = 0; i < nsym; i++) { om ^= gmul(omega[i], p); p = gmul(p, xinv); }
+    let dv = 0; p = 1;                               // Lambda'(x) = sum over odd i of C[i] x^(i-1)
+    for (let i = 1; i <= L; i += 2) { dv ^= gmul(C[i], p); p = gmul(gmul(p, xinv), xinv); }
+    if (dv === 0) return false;
+    msg[j] ^= gmul(X, gdiv(om, dv));
+  }
+  return !rsSyndromes(msg, nsym).any;
+}
+
+/* ------------------------------------------------------------------ layout */
+const ALLOWED_N = [40, 56, 72];
+const PALETTE = [[255, 40, 40], [40, 255, 40], [50, 90, 255], [255, 255, 255]];   // R G B W
+const HEADER_BYTES = 13, CRC_BYTES = 4, PACKET_OVERHEAD = HEADER_BYTES + CRC_BYTES;
+const MAGIC = 0xC1;
+
+// 16 symbols = Walsh rows 1..8 and their complements (all weight 8, mutual Hamming distance >= 8)
+function parity(x) { x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return x & 1; }
+const SYM_ON = [];            // SYM_ON[id][j] = 1 when sub-block j (row-major 4x4) is lit
+const WALSH = [];             // WALSH[r-1][j] = +1/-1
+(function () {
+  for (let r = 1; r <= 8; r++) { const w = new Int8Array(16); for (let j = 0; j < 16; j++) w[j] = parity(r & j) ? -1 : 1; WALSH.push(w); }
+  for (let id = 0; id < 16; id++) {
+    const w = WALSH[id & 7], neg = id >> 3, on = new Uint8Array(16);
+    for (let j = 0; j < 16; j++) on[j] = ((w[j] > 0) ? 1 : 0) ^ neg;
+    SYM_ON.push(on);
+  }
+})();
+
+const layoutCache = {};
+function layout(N) {
+  if (layoutCache[N]) return layoutCache[N];
+  const kind = new Uint8Array(N * N);           // 0 data, 1 anchor zone, 2 calibration
+  for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+    if ((r < 8 || r >= N - 8) && (c < 8 || c >= N - 8)) kind[r * N + c] = 1;
+  }
+  for (let k = 0; k < 8; k++) kind[8 + k] = 2;   // row 0, columns 8..15
+  const list = [];
+  for (let i = 0; i < N * N; i++) if (kind[i] === 0) list.push(i);
+  const cells = Int32Array.from(list);
+  const bits = cells.length * 6, B = Math.floor(bits / 8);
+  const m = Math.ceil(B / 255), base = Math.floor(B / m), extra = B % m;
+  const lens = [], nsyms = [], dlens = [];
+  let DB = 0;
+  for (let i = 0; i < m; i++) {
+    const len = base + (i < extra ? 1 : 0), ns = Math.max(2, 2 * Math.round(len * 0.1));
+    lens.push(len); nsyms.push(ns); dlens.push(len - ns); DB += len - ns;
+  }
+  const oc = new Int32Array(B), op = new Int32Array(B);
+  let t = 0;
+  for (let pos = 0; pos <= base; pos++) for (let cw = 0; cw < m; cw++) if (pos < lens[cw]) { oc[t] = cw; op[t] = pos; t++; }
+  const S = bits / 8 | 0;
+  const mask = new Uint8Array(Math.ceil(bits / 8) + 1);
+  let x = 0x9E3779B9 | 0;
+  for (let i = 0; i < mask.length; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; mask[i] = (x >>> 8) & 255; }
+  return (layoutCache[N] = { N, kind, cells, bits, B, m, lens, nsyms, dlens, DB, oc, op, mask, L: DB - PACKET_OVERHEAD, S });
+}
+
+/* ----------------------------------------------- packet <-> cells (sender) */
+function packetToCells(packet, N) {
+  const lay = layout(N);
+  if (packet.length !== lay.DB) throw new Error('packet size ' + packet.length + ' != frame capacity ' + lay.DB);
+  const cws = []; let off = 0;
+  for (let i = 0; i < lay.m; i++) { cws.push(rsEncode(packet.subarray(off, off + lay.dlens[i]), lay.nsyms[i])); off += lay.dlens[i]; }
+  const S = new Uint8Array(lay.mask.length);
+  for (let t = 0; t < lay.B; t++) S[t] = cws[lay.oc[t]][lay.op[t]];
+  for (let i = 0; i < S.length; i++) S[i] ^= lay.mask[i];
+  const vals = new Uint8Array(lay.cells.length);
+  for (let i = 0; i < vals.length; i++) {
+    const bp = i * 6, b = bp >> 3, o = bp & 7;
+    vals[i] = (((S[b] << 8) | S[b + 1]) >> (10 - o)) & 63;
+  }
+  return vals;
+}
+
+/** Draws a full frame through fill(x,y,w,h,colourIdx 0..3). Canvas must be cleared to black by the caller.
+ *  Frame area = (N + 2*margin) * cellPx square; returns that size in px. */
+function drawFrame(fill, N, vals, cellPx, margin) {
+  const lay = layout(N), mg = margin * cellPx;
+  const ed = []; for (let j = 0; j <= 4; j++) ed.push(Math.round(cellPx * j / 4));
+  const cell = (r, c) => [mg + c * cellPx, mg + r * cellPx];
+  // anchors
+  const corners = [[0, 0], [0, N - 7], [N - 7, 0], [N - 7, N - 7]];
+  for (const [r0, c0] of corners) for (let dr = 0; dr < 7; dr++) for (let dc = 0; dc < 7; dc++) {
+    const d = Math.max(Math.abs(dr - 3), Math.abs(dc - 3));
+    if (d === 2) continue;
+    const [x, y] = cell(r0 + dr, c0 + dc);
+    fill(x, y, cellPx, cellPx, 3);
+  }
+  const sub = (x, y, id, col) => {
+    const on = SYM_ON[id];
+    for (let i = 0; i < 4; i++) {
+      let j = 0;
+      while (j < 4) {
+        if (!on[i * 4 + j]) { j++; continue; }
+        let k = j; while (k < 4 && on[i * 4 + k]) k++;
+        fill(x + ed[j], y + ed[i], ed[k] - ed[j], ed[i + 1] - ed[i], col);
+        j = k;
+      }
+    }
+  };
+  for (let k = 0; k < 8; k++) { const [x, y] = cell(0, 8 + k); fill(x, y, cellPx, cellPx, k & 3); }   // solid colour patches
+  for (let i = 0; i < lay.cells.length; i++) {
+    const idx = lay.cells[i], r = (idx / N) | 0, c = idx - r * N, v = vals[i];
+    const [x, y] = cell(r, c);
+    sub(x, y, v >> 2, v & 3);
+  }
+  return (N + 2 * margin) * cellPx;
+}
+
+/** Convenience: render to an RGBA buffer (tests / non-canvas use). */
+function renderRGBA(N, vals, cellPx, margin) {
+  const size = (N + 2 * margin) * cellPx, data = new Uint8ClampedArray(size * size * 4);
+  for (let i = 3; i < data.length; i += 4) data[i] = 255;
+  drawFrame((x, y, w, h, ci) => {
+    const p = PALETTE[ci];
+    for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) { const o = (yy * size + xx) * 4; data[o] = p[0]; data[o + 1] = p[1]; data[o + 2] = p[2]; }
+  }, N, vals, cellPx, margin);
+  return { width: size, height: size, data };
+}
+
+/* ------------------------------------------------------------- packet format */
+function makePacket(sid, totalLen, seq, payload, DB) {
+  const p = new Uint8Array(DB);
+  p[0] = MAGIC;
+  p[1] = sid >>> 24; p[2] = sid >>> 16; p[3] = sid >>> 8; p[4] = sid;
+  p[5] = totalLen >>> 24; p[6] = totalLen >>> 16; p[7] = totalLen >>> 8; p[8] = totalLen;
+  p[9] = seq >>> 24; p[10] = seq >>> 16; p[11] = seq >>> 8; p[12] = seq;
+  p.set(payload.subarray(0, DB - PACKET_OVERHEAD), HEADER_BYTES);
+  const c = crc32(p, 0, DB - 4);
+  p[DB - 4] = c; p[DB - 3] = c >>> 8; p[DB - 2] = c >>> 16; p[DB - 1] = c >>> 24;
+  return p;
+}
+function parsePacket(p) {
+  const DB = p.length;
+  if (p[0] !== MAGIC) return null;
+  const c = (p[DB - 4] | (p[DB - 3] << 8) | (p[DB - 2] << 16) | (p[DB - 1] << 24)) >>> 0;
+  if (crc32(p, 0, DB - 4) !== c) return null;
+  const u32 = o => ((p[o] << 24) | (p[o + 1] << 16) | (p[o + 2] << 8) | p[o + 3]) >>> 0;
+  return { sid: u32(1), totalLen: u32(5), seq: u32(9), payload: p.subarray(HEADER_BYTES, DB - 4) };
+}
+
+/* --------------------------------------------------------------- container */
+/** [u16 nameLen][utf8 name][file bytes][crc32 LE of everything before] */
+function buildContainer(name, data) {
+  const nb = new TextEncoder().encode(name).subarray(0, 1000);
+  const out = new Uint8Array(2 + nb.length + data.length + 4);
+  out[0] = nb.length & 255; out[1] = nb.length >> 8;
+  out.set(nb, 2); out.set(data, 2 + nb.length);
+  const c = crc32(out, 0, out.length - 4), o = out.length - 4;
+  out[o] = c; out[o + 1] = c >>> 8; out[o + 2] = c >>> 16; out[o + 3] = c >>> 24;
+  return out;
+}
+function parseContainer(b) {
+  if (b.length < 6) return null;
+  const o = b.length - 4, c = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+  if (crc32(b, 0, o) !== c) return null;
+  const nl = b[0] | (b[1] << 8);
+  if (2 + nl > o) return null;
+  return { name: new TextDecoder().decode(b.subarray(2, 2 + nl)), data: b.subarray(2 + nl, o) };
+}
+
+/* ---------------------------------------------------------------- fountain */
+function hash32(a, b) {
+  let h = (a ^ Math.imul(b + 0x7F4A7C15, 0x85EBCA6B)) | 0;
+  h ^= h >>> 16; h = Math.imul(h, 0x85EBCA6B); h ^= h >>> 13; h = Math.imul(h, 0xC2B2AE35); h ^= h >>> 16;
+  return h >>> 0;
+}
+function mulberry32(a) {
+  return function () {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+}
+/** Coefficient bitset of equation `seq`: systematic for seq < K, afterwards dense random (p = 1/2). */
+function rowBits(sid, seq, K) {
+  const W = (K + 31) >>> 5, row = new Uint32Array(W);
+  if (seq < K) { row[seq >>> 5] = (1 << (seq & 31)) >>> 0; return row; }
+  const rnd = mulberry32(hash32(sid, seq));
+  for (let i = 0; i < W; i++) row[i] = rnd();
+  if (K & 31) row[W - 1] &= ((1 << (K & 31)) - 1) >>> 0;
+  let any = 0; for (let i = 0; i < W; i++) any |= row[i];
+  if (!any) row[0] = 1;
+  return row;
+}
+
+class FountainEncoder {
+  constructor(container, L, sid) {
+    this.L = L; this.sid = sid >>> 0; this.totalLen = container.length;
+    this.K = Math.max(1, Math.ceil(container.length / L));
+    this.Lw = (L + 3) >>> 2;
+    this.blocks = new Uint32Array(this.K * this.Lw);
+    const bytes = new Uint8Array(this.blocks.buffer);
+    for (let i = 0; i < this.K; i++) bytes.set(container.subarray(i * L, Math.min(container.length, (i + 1) * L)), i * this.Lw * 4);
+  }
+  payload(seq) {
+    const { K, Lw, blocks } = this, row = rowBits(this.sid, seq, K), acc = new Uint32Array(Lw);
+    for (let w = 0; w < row.length; w++) {
+      let bits = row[w];
+      while (bits) {
+        const low = bits & -bits, bi = 31 - Math.clz32(low), i = (w << 5) + bi, o = i * Lw;
+        for (let q = 0; q < Lw; q++) acc[q] ^= blocks[o + q];
+        bits ^= low;
+      }
+    }
+    return new Uint8Array(acc.buffer, 0, this.L);
+  }
+  packet(seq, DB) { return makePacket(this.sid, this.totalLen, seq >>> 0, this.payload(seq), DB); }
+}
+
+class FountainDecoder {
+  constructor(sid, totalLen, L) {
+    this.sid = sid >>> 0; this.totalLen = totalLen; this.L = L;
+    this.K = Math.max(1, Math.ceil(totalLen / L));
+    this.Lw = (L + 3) >>> 2; this.W = (this.K + 31) >>> 5;
+    this.rows = new Array(this.K).fill(null);
+    this.rank = 0; this.seen = new Set(); this.received = 0;
+  }
+  /** returns 'new' | 'dup' | 'redundant' */
+  add(seq, payload) {
+    if (this.seen.has(seq)) return 'dup';
+    this.seen.add(seq); this.received++;
+    const { K, Lw, W } = this;
+    const coef = rowBits(this.sid, seq, K), data = new Uint32Array(Lw);
+    new Uint8Array(data.buffer).set(payload.subarray(0, this.L));
+    let w0 = 0;
+    for (;;) {
+      while (w0 < W && coef[w0] === 0) w0++;
+      if (w0 >= W) return 'redundant';
+      const low = coef[w0] & -coef[w0], p = (w0 << 5) + (31 - Math.clz32(low)), piv = this.rows[p];
+      if (!piv) { this.rows[p] = { coef, data, w0 }; this.rank++; return 'new'; }
+      const pc = piv.coef, pd = piv.data;
+      for (let w = w0; w < W; w++) coef[w] ^= pc[w];
+      for (let q = 0; q < Lw; q++) data[q] ^= pd[q];
+    }
+  }
+  get complete() { return this.rank === this.K; }
+  /** Back-substitution; returns container bytes (length totalLen) */
+  solve() {
+    if (!this.complete) return null;
+    const { K, Lw, W } = this;
+    for (let p = K - 1; p >= 0; p--) {
+      const row = this.rows[p], coef = row.coef;
+      for (let w = p >>> 5; w < W; w++) {
+        let bits = coef[w];
+        if (w === (p >>> 5)) { const bp = p & 31; bits = bp === 31 ? 0 : ((bits & (0xFFFFFFFF << (bp + 1))) >>> 0); }   // strictly above p
+        while (bits) {
+          const low = bits & -bits, j = (w << 5) + (31 - Math.clz32(low)), d = this.rows[j].data;
+          for (let q = 0; q < Lw; q++) row.data[q] ^= d[q];
+          bits ^= low;
+        }
+      }
+    }
+    const out = new Uint8Array(K * this.L);
+    for (let i = 0; i < K; i++) out.set(new Uint8Array(this.rows[i].data.buffer, 0, this.L), i * this.L);
+    return out.subarray(0, this.totalLen);
+  }
+}
+
+/* ======================================================= camera -> packet */
+let _gray = null, _bin = null, _integ = null;
+function solveHomography(src, dst) {           // 4 point pairs -> h[8]
+  const A = [];
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = src[i], [x, y] = dst[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x, x]);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y, y]);
+  }
+  for (let c = 0; c < 8; c++) {
+    let p = c; for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    if (Math.abs(A[p][c]) < 1e-12) return null;
+    [A[c], A[p]] = [A[p], A[c]];
+    for (let r = 0; r < 8; r++) {
+      if (r === c) continue;
+      const f = A[r][c] / A[c][c];
+      for (let k = c; k < 9; k++) A[r][k] -= f * A[c][k];
+    }
+  }
+  return A.map((row, i) => row[8] / row[i]);
+}
+
+function ratio5(c0, c1, c2, c3, c4) {
+  const tot = c0 + c1 + c2 + c3 + c4;
+  if (tot < 7) return 0;
+  const m = tot / 7, v = m * 0.6;
+  return (Math.abs(c0 - m) < v && Math.abs(c1 - m) < v && Math.abs(c2 - 3 * m) < 3 * v && Math.abs(c3 - m) < v && Math.abs(c4 - m) < v) ? m : 0;
+}
+function lineCheck(bin, w, h, x0, y0, dx, dy) {
+  const at = t => { const x = x0 + dx * t, y = y0 + dy * t; return (x < 0 || y < 0 || x >= w || y >= h) ? -1 : bin[y * w + x]; };
+  if (at(0) !== 1) return null;
+  const c = [0, 0, 0, 0, 0]; let t = 0;
+  while (at(t) === 1) { c[2]++; t--; }
+  const topT = t + 1;
+  while (at(t) === 0) { c[1]++; t--; }
+  if (at(t) !== 1) return null;
+  while (at(t) === 1) { c[0]++; t--; }
+  t = 1;
+  while (at(t) === 1) { c[2]++; t++; }
+  const botT = t - 1;
+  while (at(t) === 0) { c[3]++; t++; }
+  if (at(t) !== 1) return null;
+  while (at(t) === 1) { c[4]++; t++; }
+  const m = ratio5(c[0], c[1], c[2], c[3], c[4]);
+  return m ? { m, mid: (topT + botT) / 2 + 0.5 } : null;
+}
+
+function findFinders(gray, w, h) {
+  // adaptive threshold through an integral image
+  const W1 = w + 1;
+  if (!_integ || _integ.length < W1 * (h + 1)) _integ = new Int32Array(W1 * (h + 1));
+  const I = _integ;
+  for (let x = 0; x <= w; x++) I[x] = 0;
+  for (let y = 0; y < h; y++) {
+    let run = 0; I[(y + 1) * W1] = 0;
+    for (let x = 0; x < w; x++) { run += gray[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + run; }
+  }
+  if (!_bin || _bin.length < w * h) _bin = new Uint8Array(w * h);
+  const bin = _bin, r = Math.max(8, Math.round(w / 20));
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+      const sum = I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0];
+      const mean = sum / ((x1 - x0) * (y1 - y0));
+      bin[y * w + x] = gray[y * w + x] > mean + 12 ? 1 : 0;
+    }
+  }
+  const cands = [], rs = new Int32Array(w + 2), rl = new Int32Array(w + 2), rc = new Uint8Array(w + 2);
+  for (let y = 0; y < h; y++) {
+    const row = y * w; let n = 0, prev = bin[row], start = 0;
+    for (let x = 1; x <= w; x++) {
+      const v = x < w ? bin[row + x] : prev ^ 1;
+      if (v !== prev) { rs[n] = start; rl[n] = x - start; rc[n] = prev; n++; start = x; prev = v; }
+    }
+    for (let i = 0; i + 4 < n; i++) {
+      if (!rc[i]) continue;
+      const m = ratio5(rl[i], rl[i + 1], rl[i + 2], rl[i + 3], rl[i + 4]);
+      if (!m) continue;
+      const cx0 = Math.floor(rs[i + 2] + rl[i + 2] / 2);
+      const v = lineCheck(bin, w, h, cx0, y, 0, 1);
+      if (!v) continue;
+      const cy = y + v.mid;                           // continuous coordinates (pixel k covers [k, k+1))
+      const hh = lineCheck(bin, w, h, cx0, Math.min(h - 1, Math.max(0, Math.floor(cy))), 1, 0);
+      if (!hh) continue;
+      const cx = cx0 + hh.mid, mm = (m + v.m + hh.m) / 3;
+      let hit = null;
+      for (const c of cands) if (Math.abs(c.x - cx) < mm * 1.5 && Math.abs(c.y - cy) < mm * 1.5 && Math.abs(c.m - mm) < mm * 0.5) { hit = c; break; }
+      if (hit) { const k = hit.n; hit.x = (hit.x * k + cx) / (k + 1); hit.y = (hit.y * k + cy) / (k + 1); hit.m = (hit.m * k + mm) / (k + 1); hit.n++; }
+      else if (cands.length < 200) cands.push({ x: cx, y: cy, m: mm, n: 1 });
+    }
+  }
+  return cands.filter(c => c.n >= 2).sort((a, b) => b.n - a.n).slice(0, 12);
+}
+
+function pickQuads(cands) {
+  const out = [], n = cands.length;
+  for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) for (let c = b + 1; c < n; c++) for (let d = c + 1; d < n; d++) {
+    const q = [cands[a], cands[b], cands[c], cands[d]];
+    const cx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4, cy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4;
+    q.sort((p1, p2) => Math.atan2(p1.y - cy, p1.x - cx) - Math.atan2(p2.y - cy, p2.x - cx));
+    const mavg = (q[0].m + q[1].m + q[2].m + q[3].m) / 4;
+    let mn = 1e9, mx = 0; const sides = [];
+    for (let i = 0; i < 4; i++) {
+      const p = q[i], s = q[(i + 1) % 4], len = Math.hypot(p.x - s.x, p.y - s.y);
+      sides.push(len); mn = Math.min(mn, len); mx = Math.max(mx, len);
+      if (Math.abs(p.m - mavg) > mavg * 0.45) { mn = 0; }
+    }
+    if (mn <= 0 || mx / mn > 1.7) continue;
+    const dg = Math.hypot(q[0].x - q[2].x, q[0].y - q[2].y) / Math.hypot(q[1].x - q[3].x, q[1].y - q[3].y);
+    if (dg < 0.6 || dg > 1.67) continue;
+    let bestN = 0, bestErr = 1e9;
+    for (const N of ALLOWED_N) {
+      let e = 0; for (const s of sides) e += Math.abs(s / mavg / (N - 7) - 1);
+      e /= 4; if (e < bestErr) { bestErr = e; bestN = N; }
+    }
+    if (bestErr > 0.2) continue;
+    out.push({ q, N: bestN, err: bestErr });
+  }
+  return out.sort((a, b) => a.err - b.err).slice(0, 3);
+}
+
+const WSGN = WALSH;
+function decodeCell(sx, sy, H, f, rgba, w, h, r, c, sb) {
+  // sample 16 sub-blocks (4x4), 4 jitter points each, bilinear
+  const JIT = [-0.0625, 0.0625];
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    let R = 0, G = 0, Bl = 0;
+    for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) {
+      const u = c + (j + 0.5) / 4 + JIT[a], v = r + (i + 0.5) / 4 + JIT[b];
+      const dn = H[6] * u + H[7] * v + 1;
+      let x = (H[0] * u + H[1] * v + H[2]) / dn - 0.5, y = (H[3] * u + H[4] * v + H[5]) / dn - 0.5;
+      if (x < 0) x = 0; else if (x > w - 1.001) x = w - 1.001;
+      if (y < 0) y = 0; else if (y > h - 1.001) y = h - 1.001;
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, o = (y0 * w + x0) * 4, o2 = o + w * 4;
+      const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+      R += rgba[o] * w00 + rgba[o + 4] * w10 + rgba[o2] * w01 + rgba[o2 + 4] * w11;
+      G += rgba[o + 1] * w00 + rgba[o + 5] * w10 + rgba[o2 + 1] * w01 + rgba[o2 + 5] * w11;
+      Bl += rgba[o + 2] * w00 + rgba[o + 6] * w10 + rgba[o2 + 2] * w01 + rgba[o2 + 6] * w11;
+    }
+    const k = (i * 4 + j) * 3; sb[k] = R / 4; sb[k + 1] = G / 4; sb[k + 2] = Bl / 4;
+  }
+}
+function symbolOf(sb) {
+  let best = -1, bs = -1e18, bsign = 1;
+  for (let r = 0; r < 8; r++) {
+    const wv = WSGN[r]; let s = 0;
+    for (let j = 0; j < 16; j++) { const k = j * 3; s += wv[j] * Math.max(sb[k], sb[k + 1], sb[k + 2]); }
+    const a = Math.abs(s);
+    if (a > bs) { bs = a; best = r; bsign = s < 0 ? 1 : 0; }
+  }
+  return { id: best | (bsign << 3), margin: bs };
+}
+function chroma(sb, id, black, out) {
+  const on = SYM_ON[id]; let r1 = 0, g1 = 0, b1 = 0, n1 = 0;
+  for (let j = 0; j < 16; j++) {
+    const k = j * 3;
+    if (on[j]) { r1 += sb[k]; g1 += sb[k + 1]; b1 += sb[k + 2]; n1++; }
+  }
+  fillChroma(r1 / n1, g1 / n1, b1 / n1, black, out);
+}
+function fillChroma(r, g, b, black, out) {
+  r = Math.max(r - black[0], 0); g = Math.max(g - black[1], 0); b = Math.max(b - black[2], 0);
+  const s = r + g + b + 1e-3;
+  out[0] = r / s; out[1] = g / s; out[2] = b / s; out[3] = s;
+}
+function samplePoint(H, u, v, rgba, w, h, out) {
+  const dn = H[6] * u + H[7] * v + 1;
+  let x = (H[0] * u + H[1] * v + H[2]) / dn - 0.5, y = (H[3] * u + H[4] * v + H[5]) / dn - 0.5;
+  if (x < 0) x = 0; else if (x > w - 1.001) x = w - 1.001;
+  if (y < 0) y = 0; else if (y > h - 1.001) y = h - 1.001;
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, o = (y0 * w + x0) * 4, o2 = o + w * 4;
+  for (let c = 0; c < 3; c++) out[c] = rgba[o + c] * (1 - fx) * (1 - fy) + rgba[o + 4 + c] * fx * (1 - fy) + rgba[o2 + c] * (1 - fx) * fy + rgba[o2 + 4 + c] * fx * fy;
+}
+
+function tryDecode(rgba, w, h, f, quad, N, rot, Hover) {
+  let Hh = Hover;
+  if (!Hh) {
+    const pts = []; for (let i = 0; i < 4; i++) { const p = quad[(i + rot) % 4]; pts.push([p.x * f, p.y * f]); }
+    const src = [[3.5, 3.5], [N - 3.5, 3.5], [N - 3.5, N - 3.5], [3.5, N - 3.5]];
+    Hh = solveHomography(src, pts);
+  }
+  if (!Hh) return { fail: 'homography' };
+  const sb = new Float32Array(48), ch = new Float32Array(4);
+  // black level: sample the black margin one and a half cells above the frame
+  const black = [0, 0, 0], pt = new Float32Array(3);
+  for (let i = 0; i < 12; i++) {
+    samplePoint(Hh, 8 + i * (N - 16) / 11, -1.5, rgba, w, h, pt);
+    black[0] += pt[0] / 12; black[1] += pt[1] / 12; black[2] += pt[2] / 12;
+  }
+  // calibration patches (row 0, cols 8..15): solid colours R,G,B,W,R,G,B,W. Use the 4 central sub-blocks.
+  const ref = [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]], cnt = [0, 0, 0, 0];
+  let bright = 0, pairBad = 0; const first = [];
+  for (let k = 0; k < 8; k++) {
+    decodeCell(0, 0, Hh, f, rgba, w, h, 0, 8 + k, sb);
+    let r = 0, g = 0, b = 0;
+    for (const j of [5, 6, 9, 10]) { r += sb[j * 3] / 4; g += sb[j * 3 + 1] / 4; b += sb[j * 3 + 2] / 4; }
+    if (Math.max(r - black[0], g - black[1], b - black[2]) > 50) bright++;
+    fillChroma(r, g, b, black, ch);
+    const q = k & 3; ref[q][0] += ch[0]; ref[q][1] += ch[1]; ref[q][2] += ch[2]; cnt[q]++;
+    if (k < 4) { first[q] = [ch[0], ch[1], ch[2]]; }
+    else if (Math.hypot(ch[0] - first[q][0], ch[1] - first[q][1], ch[2] - first[q][2]) > 0.15) pairBad++;
+  }
+  if (bright < 8 || pairBad) return { fail: 'calib-shape' };   // wrong orientation / not our frame
+  for (let q = 0; q < 4; q++) { ref[q][0] /= cnt[q]; ref[q][1] /= cnt[q]; ref[q][2] /= cnt[q]; }
+  for (let a = 0; a < 4; a++) for (let b = a + 1; b < 4; b++) {
+    const d = Math.hypot(ref[a][0] - ref[b][0], ref[a][1] - ref[b][1], ref[a][2] - ref[b][2]);
+    if (d < 0.12) return { fail: 'calib-colour' };
+  }
+  const lay = layout(N), n = lay.cells.length;
+  const S = new Uint8Array(lay.mask.length), vals = new Uint8Array(n), chr = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) {
+    const idx = lay.cells[i], r = (idx / N) | 0, c = idx - r * N;
+    decodeCell(0, 0, Hh, f, rgba, w, h, r, c, sb);
+    const s = symbolOf(sb); chroma(sb, s.id, black, ch); chr.set(ch, i * 4);
+    let bq = 0, bd = 1e9;
+    for (let q = 0; q < 4; q++) {
+      const d = (ch[0] - ref[q][0]) ** 2 + (ch[1] - ref[q][1]) ** 2 + (ch[2] - ref[q][2]) ** 2;
+      if (d < bd) { bd = d; bq = q; }
+    }
+    const v = (s.id << 2) | bq; vals[i] = v; const bp = i * 6, b = bp >> 3, o = bp & 7, x = v << (10 - o);
+    S[b] |= x >> 8; S[b + 1] |= x & 255;
+  }
+  for (let i = 0; i < S.length; i++) S[i] ^= lay.mask[i];
+  const cws = lay.lens.map(l => new Uint8Array(l));
+  for (let t = 0; t < lay.B; t++) cws[lay.oc[t]][lay.op[t]] = S[t];
+  const packet = new Uint8Array(lay.DB); let off = 0, corrected = 0;
+  for (let i = 0; i < lay.m; i++) {
+    const before = cws[i].slice();
+    if (!rsDecode(cws[i], lay.nsyms[i])) return { fail: 'rs', rsBad: i + 1, vals, chr, ref };
+    for (let k = 0; k < before.length; k++) if (before[k] !== cws[i][k]) corrected++;
+    packet.set(cws[i].subarray(0, lay.dlens[i]), off); off += lay.dlens[i];
+  }
+  const parsed = parsePacket(packet);
+  if (!parsed) return { fail: 'crc', vals };
+  return { ok: true, packet: parsed, N, corrected, totalBytes: lay.B };
+}
+
+/** Full camera pipeline. rgba = Uint8ClampedArray of an RGBA frame (w x h). */
+function decodeCamera(rgba, w, h, opts) {
+  if (opts && opts.H) return tryDecode(rgba, w, h, 1, null, opts.N, 0, opts.H);
+  const f = w > 2600 ? 3 : (w > 1100 ? 2 : 1), dw = Math.floor(w / f), dh = Math.floor(h / f);
+  if (!_gray || _gray.length < dw * dh) _gray = new Uint8Array(dw * dh);
+  const g = _gray;
+  for (let y = 0; y < dh; y++) for (let x = 0; x < dw; x++) {
+    let m = 0;
+    for (let yy = 0; yy < f; yy++) { let o = ((y * f + yy) * w + x * f) * 4; for (let xx = 0; xx < f; xx++, o += 4) { const v = Math.max(rgba[o], rgba[o + 1], rgba[o + 2]); m += v; } }
+    g[y * dw + x] = m / (f * f);
+  }
+  const cands = findFinders(g, dw, dh);
+  if (cands.length < 4) return { ok: false, fail: 'finders', found: cands.length };
+  const quads = pickQuads(cands);
+  if (!quads.length) return { ok: false, fail: 'geometry', found: cands.length };
+  let last = null;
+  for (const qd of quads) {
+    for (let rot = 0; rot < 4; rot++) {
+      const r = tryDecode(rgba, w, h, f, qd.q, qd.N, rot);
+      if (r.ok) { r.quad = qd.q.map(p => [p.x * f, p.y * f]); return r; }
+      if (!last || (r.fail === 'rs' || r.fail === 'crc')) { last = r; last.quad = qd.q.map(p => [p.x * f, p.y * f]); last.N = qd.N; }
+    }
+  }
+  last.ok = false;
+  return last;
+}
+
+const api = {
+  ALLOWED_N, PALETTE, PACKET_OVERHEAD, crc32, rsEncode, rsDecode, layout, packetToCells, drawFrame, renderRGBA,
+  makePacket, parsePacket, buildContainer, parseContainer, rowBits, FountainEncoder, FountainDecoder,
+  decodeCamera, solveHomography, _tryDecode: tryDecode
+};
+if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AG = api;
+})(typeof self !== 'undefined' ? self : this);
+</script>
 <script>
 (() => {
 'use strict';
-const video=document.getElementById('video'), canvas=document.getElementById('canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
-const startBtn=document.getElementById('start'),stopBtn=document.getElementById('stop'),downloadBtn=document.getElementById('download');
-const statusEl=document.getElementById('status'),details=document.getElementById('details'),percent=document.getElementById('percent'),grid=document.getElementById('grid');
-let stream=null, raf=0, session=null, total=0, expectedCrc='', originalName='', busy=false, lastText='', lastScan=0, decodedCount=0, validCount=0, badCount=0;
-const rows=new Map(); let expectedSize=0, blockSize=0;
-const scanStats=document.getElementById('scanStats');
-function stats(){scanStats.textContent=`Decoded: ${decodedCount} · Valid equations: ${validCount} · Invalid: ${badCount}`}
-function say(s){statusEl.textContent=s}
-function crc32(bytes){let c=0xffffffff;for(const b of bytes){c^=b;for(let k=0;k<8;k++)c=(c&1)?(c>>>1)^0xedb88320:c>>>1}return ((c^0xffffffff)>>>0).toString(16).toUpperCase().padStart(8,'0')}
-function b64ToBytes(s){const bin=atob(s),out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out}
-function decodeUtf8B64(s){return new TextDecoder().decode(b64ToBytes(s))}
-function xorInto(a,b){for(let i=0;i<a.length;i++)a[i]^=b[i]}
-function renderGrid(){grid.innerHTML='';for(let i=0;i<total;i++){const d=document.createElement('div');d.className='cell'+(rows.has(i)?' done':'');grid.appendChild(d)}
- const n=total?Math.floor(rows.size/total*100):0;percent.textContent=n+'%';details.textContent=total?`${rows.size} of ${total} independent equations · session ${session}`:''}
-function resetTransfer(){rows.clear();total=0;session=null;expectedCrc='';originalName='';expectedSize=0;blockSize=0;downloadBtn.disabled=true;renderGrid()}
-function accept(text){
- if(!text.startsWith('FNT1|'))return;decodedCount++;stats();if(text===lastText)return;lastText=text;
- const p=text.split('|');if(p.length!==11){badCount++;stats();return;}
- const [,sid,kS,seqS,degreeS,indexS,crc,name64,sizeS,packetCrc,payload64]=p;
- const k=Number(kS),seq=Number(seqS),degree=Number(degreeS),size=Number(sizeS),indices=indexS?indexS.split(',').map(Number):[];
- if(!Number.isInteger(k)||k<1||k>200000||!Number.isInteger(seq)||seq<0||!Number.isInteger(degree)||degree<1||degree>k||indices.length!==degree||!Number.isSafeInteger(size)||size<0){badCount++;stats();return;}
- if(indices.some(x=>!Number.isInteger(x)||x<0||x>=k)||new Set(indices).size!==indices.length){badCount++;stats();return;}
- const payload=b64ToBytes(payload64);if(!payload.length||crc32(new TextEncoder().encode(payload64))!==packetCrc.toUpperCase()){badCount++;stats();return;}
- if(session!==null&&session!==sid)resetTransfer();
- if(session===null){session=sid;total=k;expectedCrc=crc.toUpperCase();originalName=decodeUtf8B64(name64);expectedSize=size;blockSize=payload.length;}
- if(session!==sid||total!==k||expectedCrc!==crc.toUpperCase()||expectedSize!==size||payload.length!==blockSize){badCount++;stats();return;}
- let set=new Set(indices), data=payload.slice();
- while(set.size){let pivot=Infinity;for(const v of set)if(v<pivot)pivot=v;const existing=rows.get(pivot);if(!existing){rows.set(pivot,{set,data});validCount++;stats();renderGrid();say('Receiving Fountain equations…');if(rows.size===total)finish();return;}for(const x of existing.set){if(set.has(x))set.delete(x);else set.add(x)}xorInto(data,existing.data);}
- // A zero coefficient row is redundant; nonzero payload would indicate corruption.
- if(data.some(x=>x!==0)){badCount++;stats();}
- renderGrid();
+const $ = id => document.getElementById(id);
+const video = $('video'), work = $('work'), wctx = work.getContext('2d', { willReadFrequently: true });
+const overlay = $('overlay'), octx = overlay.getContext('2d');
+const startBtn = $('start'), stopBtn = $('stop'), dlBtn = $('download');
+let stream = null, running = false, busy = false, wake = null;
+let dec = null, key = '', fileInfo = null, done = null, t0 = 0;
+const S = { frames: 0, ok: 0, fail: {}, uniq: 0, lastTick: 0, perSec: 0, tickFrames: 0, bytes: 0 };
+
+function say(t) { $('status').textContent = t; }
+function ui() {
+  const K = dec ? dec.K : 0, pct = dec ? Math.floor(dec.rank / K * 100) : 0;
+  $('percent').textContent = done ? '100%' : pct + '%'; $('fill').style.width = (done ? 100 : pct) + '%';
+  $('details').textContent = dec ? '已收 ' + dec.rank + ' 個獨立封包 / 需要 ' + K + '（共收 ' + dec.received + ' 個不同封包，檔案 ' + dec.totalLen + ' B 含檔名與驗證）' : '';
+  const secs = t0 ? (performance.now() - t0) / 1000 : 0;
+  const f = Object.entries(S.fail).map(([k, v]) => k + ':' + v).join(' ');
+  $('stats').textContent = '處理 ' + S.frames + ' 張影像 · 成功解碼 ' + S.ok + ' · 失敗 [' + (f || '-') + '] · ' + S.perSec.toFixed(1) + ' 張/秒' +
+    (secs > 1 && dec ? ' · 有效速率 ' + (dec.received * dec.L / secs / 1024).toFixed(1) + ' KB/s' : '');
 }
-function finish(){
- try{
-  const solved=new Array(total);
-  for(let i=total-1;i>=0;i--){const row=rows.get(i);if(!row){say('More repair packets are needed. Keep scanning.');return;}const out=row.data.slice();for(const j of row.set){if(j!==i){if(!solved[j])throw new Error('Equation set is not solvable yet.');xorInto(out,solved[j]);}}solved[i]=out;}
-  const all=new Uint8Array(total*blockSize);for(let i=0;i<total;i++)all.set(solved[i],i*blockSize);
-  const bytes=all.slice(0,expectedSize),actual=crc32(bytes);
-  if(actual!==expectedCrc){say('Decoded equations but checksum mismatch. Keep scanning for more equations.');return;}
-  const blob=new Blob([bytes],{type:'application/octet-stream'}),url=URL.createObjectURL(blob);
-  downloadBtn.disabled=false;downloadBtn.onclick=()=>{const a=document.createElement('a');a.href=url;a.download=originalName||'received.bin';document.body.appendChild(a);a.click();a.remove()};
-  percent.textContent='100%';say('100% — Fountain decode complete; checksum verified. Tap Download.');
- }catch(e){say('Fountain decode: '+e.message)}
+function resetAll() {
+  dec = null; key = ''; fileInfo = null; done = null; t0 = 0; dlBtn.disabled = true;
+  Object.assign(S, { frames: 0, ok: 0, fail: {}, uniq: 0 }); ui();
 }
-async function scan(){
- if(!stream||busy)return;busy=true;
- try{
-  const now=performance.now();
-  if(video.readyState>=2 && now-lastScan>=100){
-   lastScan=now;
-   const w=video.videoWidth,h=video.videoHeight,side=Math.min(w,h),ox=Math.floor((w-side)/2),oy=Math.floor((h-side)/2),half=Math.floor(side/2);
-   // Sender V4 places four independent QR codes in a centered 2x2 square.
-   // Crop each quadrant separately so jsQR can decode each tile using the existing library.
-   const crops=[[ox,oy,side,side],[ox,oy,half,half],[ox+half,oy,half,half],[ox,oy+half,half,half],[ox+half,oy+half,half,half]];
-   for(const [x,y,cw,ch] of crops){
-    canvas.width=cw;canvas.height=ch;ctx.drawImage(video,x,y,cw,ch,0,0,cw,ch);
-    const img=ctx.getImageData(0,0,cw,ch);
-    if(typeof jsQR!=='undefined'){
-     const code=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});
-     if(code)accept(code.data);
-    }
-   }
+function drawQuad(quad, good) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (overlay.width !== vw) { overlay.width = vw; overlay.height = vh; }
+  octx.clearRect(0, 0, vw, vh);
+  if (!quad) return;
+  octx.lineWidth = Math.max(3, vw / 200); octx.strokeStyle = good ? '#27d17f' : '#ffb020';
+  octx.beginPath(); quad.forEach((p, i) => i ? octx.lineTo(p[0], p[1]) : octx.moveTo(p[0], p[1])); octx.closePath(); octx.stroke();
+}
+function onPacket(res) {
+  const p = res.packet, lay = AG.layout(res.N);
+  if (p.payload.length !== lay.L || p.totalLen < 6 || p.totalLen > 400 * 1024 * 1024) { S.fail.bad = (S.fail.bad || 0) + 1; return; }
+  const k = p.sid + ':' + res.N + ':' + p.totalLen;
+  if (k !== key) {
+    if (done) return;                                   // finished; ignore until reset
+    key = k; dec = new AG.FountainDecoder(p.sid, p.totalLen, lay.L); t0 = performance.now();
   }
- }catch(e){say('Scan frame error: '+e.message)}
- busy=false;raf=requestAnimationFrame(scan);
+  if (done) return;
+  dec.add(p.seq, p.payload);
+  if (dec.complete) finish();
+  say(dec.complete ? '還原中…' : '接收中… 持續對準畫面');
 }
-startBtn.onclick=async()=>{
- try{
-  if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera API unavailable. Open this page in Safari/Chrome over HTTPS.');
-  if(typeof jsQR==='undefined')throw new Error('QR decoder did not load. Check the network connection.');
-  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
-  video.srcObject=stream;await video.play();startBtn.disabled=true;stopBtn.disabled=false;say('Camera active. Aim at the centered 2x2 Fountain QR grid on the computer screen.');scan();
- }catch(e){say('Camera could not start: '+e.message+' Check browser permission and use HTTPS.');}
+function finish() {
+  say('正在還原檔案…');
+  setTimeout(() => {
+    const bytes = dec.solve(), pc = bytes && AG.parseContainer(bytes);
+    if (!pc) { say('還原完成但整檔 CRC32 不符（可能是不同傳輸的封包混入）。已自動重新開始，請再掃一次。'); const k = key; resetAll(); return; }
+    const blob = new Blob([pc.data], { type: 'application/octet-stream' }), url = URL.createObjectURL(blob);
+    done = { name: pc.name || 'received.bin', size: pc.data.length };
+    dlBtn.disabled = false; dlBtn.textContent = '下載 ' + done.name + '（' + done.size + ' B）';
+    dlBtn.onclick = () => { const a = document.createElement('a'); a.href = url; a.download = done.name; document.body.appendChild(a); a.click(); a.remove(); };
+    say('100% — 已完成並通過 CRC32 驗證。請按下方按鈕下載。');
+    stop(true); ui();
+    try { navigator.vibrate && navigator.vibrate(200); } catch (e) {}
+  }, 30);
+}
+function processFrame() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return;
+  if (work.width !== vw || work.height !== vh) { work.width = vw; work.height = vh; }
+  wctx.drawImage(video, 0, 0, vw, vh);
+  const img = wctx.getImageData(0, 0, vw, vh);
+  const res = AG.decodeCamera(img.data, vw, vh);
+  S.frames++; S.tickFrames++;
+  const now = performance.now();
+  if (now - S.lastTick > 1000) { S.perSec = S.tickFrames * 1000 / (now - S.lastTick); S.tickFrames = 0; S.lastTick = now; }
+  if (res.ok) { S.ok++; drawQuad(res.quad, true); onPacket(res); }
+  else {
+    const why = res.fail || '?'; S.fail[why] = (S.fail[why] || 0) + 1; drawQuad(res.quad || null, false);
+    if (!dec || !dec.rank) say(why === 'finders' || why === 'geometry' ? '找不到四個角落的方框：請讓整個矩陣完整入鏡、保持穩定。' :
+      (why === 'rs' || why === 'crc') ? '已找到矩陣但太模糊/反光：靠近一點、對焦、降低螢幕反光，或請傳送端改用「大格」。' : '調整角度，讓矩陣正對鏡頭。');
+  }
+  ui();
+}
+let pending = false;
+function next() {
+  if (!running || pending) return;
+  pending = true; let fired = false;
+  const go = () => { if (fired) return; fired = true; pending = false; loop(); };
+  if ('requestVideoFrameCallback' in video) video.requestVideoFrameCallback(go); else requestAnimationFrame(go);
+  setTimeout(go, 150);                       // watchdog: never stall if the frame callback is throttled
+}
+function loop() {
+  if (!running) return;
+  if (busy) { next(); return; }
+  busy = true;
+  try { processFrame(); } catch (e) { say('處理影像錯誤：' + e.message); }
+  busy = false; next();
+}
+startBtn.onclick = async () => {
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('瀏覽器不支援相機 API，請用 HTTPS 開啟。');
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    try { const tr = stream.getVideoTracks()[0], cap = tr.getCapabilities ? tr.getCapabilities() : {};
+      const adv = {}; if (cap.focusMode && cap.focusMode.includes('continuous')) adv.focusMode = 'continuous';
+      if (Object.keys(adv).length) await tr.applyConstraints({ advanced: [adv] }); } catch (e) {}
+    video.srcObject = stream; await video.play();
+    startBtn.disabled = true; stopBtn.disabled = false; running = true; S.lastTick = performance.now();
+    if (!dec) say('相機已啟動：請對準電腦螢幕上的彩色矩陣。'); else say('繼續接收…');
+    try { if ('wakeLock' in navigator) wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+    loop();
+  } catch (e) { say('無法啟動相機：' + e.message + '（請允許相機權限並使用 HTTPS）'); }
 };
-function stop(){cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;startBtn.disabled=false;stopBtn.disabled=true;say('Camera stopped.')}
-stopBtn.onclick=stop;
-document.getElementById('reset').onclick=()=>{stop();resetTransfer();lastText='';decodedCount=0;validCount=0;badCount=0;stats();say('Cleared. Start the camera to scan a new transfer.')};
-window.addEventListener('pagehide',stop);
+function stop(keepMsg) {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null; startBtn.disabled = false; stopBtn.disabled = true;
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  try { if (wake) wake.release(); } catch (e) {} wake = null;
+  if (!keepMsg) say('相機已停止。');
+}
+stopBtn.onclick = () => stop();
+$('reset').onclick = () => { stop(); resetAll(); say('已清除。按「開啟相機」開始新的傳輸。'); };
+window.addEventListener('pagehide', () => stop(true));
+ui();
 })();
 </script>
 </body></html>
